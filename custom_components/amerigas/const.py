@@ -8,8 +8,22 @@ CONF_SCAN_INTERVAL: Final = "scan_interval"
 DEFAULT_SCAN_INTERVAL: Final = 6  # hours
 
 # API Constants
+# v3.2.4: The login sequence mirrors what a browser does on myamerigas.com
+# (confirmed from a HAR capture of a successful login, Dec 2026):
+#   1. GET  /Login/Login?BrandId=002          (sets .AspNetCore.Session cookie)
+#   2. POST /Profile/ValidateEmailExpression  (page's own email check)
+#   3. POST /Login/Login                       (returns JSON with redirectUrl)
+#   4. GET  <redirectUrl>                      (/eSign/eSign -> /Dashboard/Dashboard,
+#                                              or /Dashboard/SelectLocationsV1 for
+#                                              accounts with multiple locations)
+# See issue #38.
+API_BASE_URL: Final = "https://www.myamerigas.com"
+API_LOGIN_PAGE_URL: Final = "https://www.myamerigas.com/Login/Login?BrandId=002"
+API_VALIDATE_EMAIL_URL: Final = "https://www.myamerigas.com/Profile/ValidateEmailExpression"
 API_LOGIN_URL: Final = "https://www.myamerigas.com/Login/Login"
 API_DASHBOARD_URL: Final = "https://www.myamerigas.com/Dashboard/Dashboard"
+# Path fragment of the location picker that multi-location accounts are sent to
+SELECT_LOCATIONS_PATH: Final = "/dashboard/selectlocations"
 API_TIMEOUT: Final = 45 #seconds; increase if you have a slow connection (or AmeriGas is slow)
 
 # Sensor Keys

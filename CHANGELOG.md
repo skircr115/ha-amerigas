@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.4] - 2026-12-05
+
+### 🐛 Bug Fix — Login Follows the Portal's Own Flow; Clear Error for Multi-Location Accounts (Issue #38)
+
+A HAR capture of a successful browser login showed the exact sequence the MyAmeriGas login page uses. The integration previously skipped everything except the login POST and then requested `/Dashboard/Dashboard` directly. That works for single-location accounts, but accounts with several service locations are redirected to `/Dashboard/SelectLocationsV1` after login, so the dashboard page has no `accountSummaryViewModel` and setup failed with a misleading "Failed to connect to AmeriGas" error. The #38 reporter's working Playwright login returned exactly that redirect.
+
+**Fix:** The login now mirrors the browser: GET `/Login/Login?BrandId=002` (sets the `.AspNetCore.Session` and load-balancer cookies), POST `/Profile/ValidateEmailExpression`, POST `/Login/Login`, then follow the returned `redirectUrl` (`/eSign/eSign` → dashboard for single-location accounts). If the account is sent to the location picker and the dashboard has no account data, a new `AmeriGasMultipleLocationsError` is raised and the config flow shows a specific `multiple_locations` error. Choosing a location is not supported yet.
+
+**Note:** v3.2.2's notes pointed to v3.2.3 for this work; v3.2.3 only shipped a manifest update. The HAR also showed no anti-forgery token, CAPTCHA, or bot-management service on the login page.
+
+### 🔧 Technical Changes
+
+**`const.py`**
+- Added `API_BASE_URL`, `API_LOGIN_PAGE_URL`, `API_VALIDATE_EMAIL_URL`, `SELECT_LOCATIONS_PATH`
+
+**`api.py`**
+- Added `AmeriGasMultipleLocationsError(AmeriGasAPIError)`
+- Added `_prime_login_session()` and `_validate_email()`; both are best effort and never block login
+- Login POST now follows `redirectUrl`; falls back to `/Dashboard/Dashboard` when there is none or the target has no account data (the pre-v3.2.4 behavior)
+- All portal requests send a full, current Chrome header set (`_CHROME_MAJOR` keeps the version in one place)
+- Warnings now log the redirect target and final URL when account data is missing
+
+**`config_flow.py` / `strings.json` / `translations/en.json`**
+- Added `MultipleLocations` and the `multiple_locations` error string for both the config and options flows
+
+**Tests**
+- Added `tests/test_login_flow.py`, which mocks the portal (with `aioresponses`) for single-location, multi-location, fallback and rejected-login cases
+- Added `requirements_test.txt`
+
+**`manifest.json`**
+- Version bumped to `3.2.4`
+
+### 🔄 Migration Notes
+
+No breaking changes. Update via HACS and restart. Adds two small requests (login page and email check) per refresh.
+
+---
+
+## [3.2.3] - 2026-10-01
+
+- `manifest.json` update only (#40).
+
+---
+
 ## [3.2.2] - 2026-09-07
 
 ### 🐛 Bug Fix — Misleading "Invalid Authentication" for Correct Credentials (Fixes #38)
@@ -13,7 +57,7 @@ Some users with correct MyAmeriGas credentials saw the config flow fail with a g
 
 **Fix:** `_async_fetch_dashboard()` in `api.py` now checks the login response message against a known set of bad-credentials phrases. A recognized bad-credentials message still raises `AmeriGasAuthError` (→ `invalid_auth`). Any other rejection message — including the bot-detection response — now raises a new `AmeriGasLoginBlockedError` (→ new `login_blocked` error string: *"AmeriGas rejected this login attempt as automated traffic rather than a bad password..."*), and the raw message is logged at `WARNING` for diagnosis.
 
-**Note:** This fix corrects the *error message* shown to the user — it does not change whether the underlying automated-traffic rejection happens in the first place. See v3.2.3 for work on that.
+**Note:** This fix corrects the *error message* shown to the user — it does not change whether the underlying automated-traffic rejection happens in the first place. See v3.2.4 for work on that.
 
 ### 🔧 Technical Changes
 
@@ -38,7 +82,7 @@ Some users with correct MyAmeriGas credentials saw the config flow fail with a g
 
 ### 🔄 Migration Notes
 
-No breaking changes. Update via HACS and restart. Existing sensors, entities, and automations are unaffected. Users who were previously blocked by this login issue will now see an accurate error message; the underlying block itself is addressed separately in v3.2.3.
+No breaking changes. Update via HACS and restart. Existing sensors, entities, and automations are unaffected. Users who were previously blocked by this login issue will now see an accurate error message; the underlying block itself is addressed separately in v3.2.4.
 
 ---
 
