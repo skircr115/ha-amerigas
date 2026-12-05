@@ -8,10 +8,19 @@ import logging
 import re
 from datetime import datetime
 from typing import Any, Final
+from urllib.parse import urljoin
 
 from homeassistant.util import dt as dt_util
 
-from .const import API_LOGIN_URL, API_DASHBOARD_URL, API_TIMEOUT
+from .const import (
+    API_BASE_URL,
+    API_DASHBOARD_URL,
+    API_LOGIN_PAGE_URL,
+    API_LOGIN_URL,
+    API_TIMEOUT,
+    API_VALIDATE_EMAIL_URL,
+    SELECT_LOCATIONS_PATH,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,6 +50,19 @@ class AmeriGasLoginBlockedError(AmeriGasAPIError):
     """
 
 
+class AmeriGasMultipleLocationsError(AmeriGasAPIError):
+    """Login succeeded, but the account has more than one service location.
+
+    Added in v3.2.4. Accounts with multiple locations are sent to
+    /Dashboard/SelectLocationsV1 after login instead of the dashboard, so the
+    dashboard page doesn't contain accountSummaryViewModel until a location is
+    chosen. Choosing a location isn't supported yet; this exception lets the
+    config flow say so clearly instead of reporting "Failed to connect".
+
+    See: https://github.com/skircr115/ha-amerigas/issues/38
+    """
+
+
 # Substrings (matched case-insensitively) that AmeriGas's login endpoint has been
 # observed to return when credentials are genuinely wrong. Any other `success:
 # false` message is treated as AmeriGasLoginBlockedError rather than assumed to be
@@ -53,6 +75,60 @@ KNOWN_INVALID_CREDENTIAL_PHRASES: Final[tuple[str, ...]] = (
     "incorrect",
     "invalid credentials",
 )
+
+
+# v3.2.4: Browser identity sent with every portal request. Previously only the
+# login POST set a truncated User-Agent. Keep the Chrome major version current:
+# an outdated browser version is itself a common automation signal.
+_CHROME_MAJOR: Final = "158"
+_USER_AGENT: Final = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    f"(KHTML, like Gecko) Chrome/{_CHROME_MAJOR}.0.0.0 Safari/537.36"
+)
+_BASE_HEADERS: Final[dict[str, str]] = {
+    "User-Agent": _USER_AGENT,
+    "Accept-Language": "en-US,en;q=0.9",
+    "sec-ch-ua": (
+        f'"Chromium";v="{_CHROME_MAJOR}", "Not.A/Brand";v="24", '
+        f'"Google Chrome";v="{_CHROME_MAJOR}"'
+    ),
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+}
+# Headers for a full-page navigation (login page, post-login redirect, dashboard)
+_NAVIGATE_HEADERS: Final[dict[str, str]] = {
+    **_BASE_HEADERS,
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,image/apng,*/*;q=0.8"
+    ),
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+}
+# Headers for the login page's jQuery AJAX calls (email check, login POST)
+_XHR_HEADERS: Final[dict[str, str]] = {
+    **_BASE_HEADERS,
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "X-Requested-With": "XMLHttpRequest",
+    "Origin": API_BASE_URL,
+    "Referer": API_LOGIN_PAGE_URL,
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+}
+
+_ACCOUNT_SUMMARY_PATTERN: Final = re.compile(
+    r"accountSummaryViewModel\s*=\s*({.*?});", re.DOTALL
+)
+
+
+def _is_select_locations(url: Any) -> bool:
+    """Return True if a URL (or path) points at the multi-location picker."""
+    return SELECT_LOCATIONS_PATH in str(url).lower()
 
 
 class AmeriGasAPI:
@@ -97,20 +173,64 @@ class AmeriGasAPI:
             # Close session after each fetch to prevent unclosed connection warnings
             await self.close()
 
+    def _timeout(self) -> aiohttp.ClientTimeout:
+        return aiohttp.ClientTimeout(total=API_TIMEOUT)
+
+    async def _prime_login_session(self, session: aiohttp.ClientSession) -> None:
+        """Load the login page before logging in, as a browser does.
+
+        Added in v3.2.4. This is where the portal sets its .AspNetCore.Session
+        and load-balancer affinity cookies; the session keeps them for the
+        login POST. Best effort: if it fails, login continues as it did before
+        v3.2.4 (which works for most accounts).
+        """
+        try:
+            async with session.get(
+                API_LOGIN_PAGE_URL, headers=_NAVIGATE_HEADERS, timeout=self._timeout()
+            ) as response:
+                await response.read()
+                _LOGGER.debug("Login page GET returned status %s", response.status)
+        except (aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.debug("Login page GET failed (%s); continuing without it", err)
+
+    async def _validate_email(self, session: aiohttp.ClientSession) -> None:
+        """Call the email check the login page runs before every login.
+
+        Added in v3.2.4. Best effort, the result is only logged.
+        """
+        try:
+            async with session.post(
+                API_VALIDATE_EMAIL_URL,
+                data={"emailAddress": self.username.strip()},
+                headers=_XHR_HEADERS,
+                timeout=self._timeout(),
+            ) as response:
+                body = await response.text()
+                _LOGGER.debug(
+                    "Email check returned status %s, body %s", response.status, body[:20]
+                )
+        except (aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.debug("Email check failed (%s); continuing without it", err)
+
+    async def _get_page(
+        self, session: aiohttp.ClientSession, url: str
+    ) -> tuple[int, str, str]:
+        """GET a portal page, following redirects. Returns (status, final URL, body)."""
+        async with session.get(
+            url, headers=_NAVIGATE_HEADERS, timeout=self._timeout()
+        ) as response:
+            return response.status, str(response.url), await response.text()
+
     async def _async_fetch_dashboard(self) -> tuple[dict[str, Any], str]:
-        """Login and fetch dashboard data."""
+        """Log in the way the portal's own login page does, then fetch the dashboard."""
         session = await self._get_session()
-        
-        # Base64 encode credentials
+
+        await self._prime_login_session(session)
+        await self._validate_email(session)
+
+        # The login page base64-encodes both values with btoa() before posting
         encoded_email = base64.b64encode(self.username.encode()).decode()
         encoded_password = base64.b64encode(self.password.encode()).decode()
-
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'Accept': 'application/json, text/javascript, */*; q=0.01',
-            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            'X-Requested-With': 'XMLHttpRequest'
-        }
 
         login_data = {
             'loginViewModel[EmailAddress]': encoded_email,
@@ -122,13 +242,13 @@ class AmeriGasAPI:
         async with session.post(
             API_LOGIN_URL,
             data=login_data,
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=API_TIMEOUT)
+            headers=_XHR_HEADERS,
+            timeout=self._timeout(),
         ) as response:
             if response.status != 200:
                 raise AmeriGasAuthError(f"Login failed with status {response.status}")
 
-            login_result = await response.json()
+            login_result = await response.json(content_type=None)
             if not login_result.get('success'):
                 error_msg = login_result.get('message', 'Unknown error')
                 error_msg_lower = error_msg.lower()
@@ -136,13 +256,10 @@ class AmeriGasAPI:
                 if any(phrase in error_msg_lower for phrase in KNOWN_INVALID_CREDENTIAL_PHRASES):
                     raise AmeriGasAuthError(f"Login failed: {error_msg}")
 
-                # Not a recognized bad-credentials message. Most commonly this is
-                # AmeriGas's bot-detection response ("Sorry, we are unable to
-                # process your request at this time..."), returned even for
-                # correct credentials when the request doesn't look like it came
-                # from a browser. Log the raw message for diagnosis and raise a
-                # distinct exception so the user isn't told their password is
-                # wrong when it may well be correct. See issue #38.
+                # Not a recognized bad-credentials message, e.g. "Sorry, we are
+                # unable to process your request at this time...". Log the raw
+                # message for diagnosis and raise a distinct exception so the
+                # user isn't told their password is wrong. See issue #38.
                 _LOGGER.warning(
                     "AmeriGas login rejected with an unrecognized message "
                     "(not a known bad-credentials response): %s",
@@ -150,23 +267,60 @@ class AmeriGasAPI:
                 )
                 raise AmeriGasLoginBlockedError(f"Login blocked: {error_msg}")
 
-        # Get dashboard
-        async with session.get(
-            API_DASHBOARD_URL,
-            timeout=aiohttp.ClientTimeout(total=API_TIMEOUT)
-        ) as response:
-            if response.status != 200:
-                raise AmeriGasAPIError(f"Dashboard fetch failed with status {response.status}")
+        # v3.2.4: Follow the redirect the portal asks for, as the browser does.
+        # Single-location accounts get /eSign/eSign, which redirects to the
+        # dashboard; multi-location accounts get /Dashboard/SelectLocationsV1.
+        redirect_path = login_result.get('redirectUrl') or ''
+        _LOGGER.debug("Login succeeded; portal redirect target: %s", redirect_path or "(none)")
+        multi_location = _is_select_locations(redirect_path)
 
-            dashboard_text = await response.text()
+        dashboard_text: str | None = None
+        final_url = ""
+        if redirect_path and not multi_location:
+            status, final_url, text = await self._get_page(
+                session, urljoin(API_BASE_URL, redirect_path)
+            )
+            if _is_select_locations(final_url):
+                multi_location = True
+            elif status == 200 and _ACCOUNT_SUMMARY_PATTERN.search(text):
+                dashboard_text = text
+            else:
+                _LOGGER.debug(
+                    "Redirect target %s (status %s) has no account data; "
+                    "requesting the dashboard directly",
+                    final_url, status,
+                )
 
-        # Parse accountSummaryViewModel from JavaScript
-        pattern = r'accountSummaryViewModel\s*=\s*({.*?});'
-        match = re.search(pattern, dashboard_text, re.DOTALL)
+        if dashboard_text is None:
+            # Pre-v3.2.4 behavior, and the fallback for anything unexpected.
+            # Also tried for multi-location accounts, in case the portal shows
+            # a default location's dashboard.
+            status, final_url, text = await self._get_page(session, API_DASHBOARD_URL)
+            if _is_select_locations(final_url):
+                multi_location = True
+            if status == 200 and _ACCOUNT_SUMMARY_PATTERN.search(text):
+                dashboard_text = text
+            elif multi_location:
+                _LOGGER.warning(
+                    "AmeriGas account has multiple service locations "
+                    "(login redirected to %s), which this integration does not "
+                    "support yet. See issue #38.",
+                    redirect_path or final_url,
+                )
+                raise AmeriGasMultipleLocationsError(
+                    "Account has multiple service locations"
+                )
+            elif status != 200:
+                raise AmeriGasAPIError(f"Dashboard fetch failed with status {status}")
+            else:
+                _LOGGER.warning(
+                    "Dashboard page (%s) did not contain accountSummaryViewModel; "
+                    "login redirect target was %s",
+                    final_url, redirect_path or "(none)",
+                )
+                raise AmeriGasAPIError("Could not find accountSummaryViewModel in page")
 
-        if not match:
-            raise AmeriGasAPIError("Could not find accountSummaryViewModel in page")
-
+        match = _ACCOUNT_SUMMARY_PATTERN.search(dashboard_text)
         return json.loads(match.group(1)), dashboard_text
 
     def _parse_account_data(self, account_data: dict[str, Any], dashboard_html: str | None = None) -> dict[str, Any]:

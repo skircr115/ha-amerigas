@@ -14,6 +14,7 @@
       "cannot_connect": "Failed to connect to AmeriGas. Please check your internet connection.",
       "invalid_auth": "Invalid username or password. Please verify your MyAmeriGas credentials.",
       "login_blocked": "AmeriGas rejected this login attempt as automated traffic rather than a bad password — your credentials may be correct. See the README troubleshooting section (\"Login fails as Invalid authentication despite correct credentials\") for details.",
+      "multiple_locations": "Your AmeriGas login worked, but this account has more than one service location, which this integration doesn't support yet. Please add a comment to issue #38 on GitHub so we can add support.",
       "unknown": "Unexpected error occurred. Please try again."
     },
     "abort": {
@@ -35,10 +36,11 @@
       "cannot_connect": "Failed to connect to AmeriGas. Please try again.",
       "invalid_auth": "Invalid email address or password.",
       "login_blocked": "AmeriGas rejected this login attempt as automated traffic rather than a bad password — your credentials may be correct. See the README troubleshooting section for details.",
+      "multiple_locations": "Your AmeriGas login worked, but this account has more than one service location, which this integration doesn't support yet. Please add a comment to issue #38 on GitHub so we can add support.",
       "unknown": "Unexpected error. Check the Home Assistant logs for details."
     }
   },
-    "services": {
+  "services": {
     "set_pre_delivery_level": {
       "name": "Set Pre-Delivery Level",
       "description": "Manually set the pre-delivery tank level for accurate consumption tracking.",
