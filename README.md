@@ -13,7 +13,7 @@
 
 ### 🔐 Login Follows the Portal's Own Flow, and Multi-Location Accounts Get a Clear Error (Issue #38)
 
-The integration now logs in the same way the MyAmeriGas login page does: it loads the login page first (picking up the portal's session cookies), runs the page's email check, posts the login, and then follows the redirect the portal returns instead of jumping straight to the dashboard. Requests also carry a current, complete set of browser headers.
+The integration still logs in the same way v3.2.3 did. If AmeriGas rejects that login with its "unable to process your request" message, it now retries once using the same request sequence as the MyAmeriGas login page: it loads the login page first, runs the page's email check, and posts the login with a full set of browser headers. After login it follows the redirect the portal returns instead of jumping straight to the dashboard.
 
 Accounts with **more than one service location** are sent to a location picker after login instead of the dashboard. Previously this showed up as a misleading **"Failed to connect to AmeriGas"** error. The integration now detects it and says so directly. Picking a location isn't supported yet. If you see this error, please comment on [issue #38](https://github.com/skircr115/ha-amerigas/issues/38).
 
@@ -188,7 +188,7 @@ Data refreshes automatically at **00:00, 06:00, 12:00, and 18:00** daily, plus i
 - Double check your credentials work by logging in directly at myamerigas.com in a normal browser first.
 - Retry adding the integration — this rejection has been reported to be intermittent for some accounts.
 - Check the Home Assistant logs (`custom_components.amerigas`) for the exact message AmeriGas returned; it's logged at `WARNING` level to help with diagnosis.
-- If this persists, please comment on [issue #38](https://github.com/skircr115/ha-amerigas/issues/38) with your log line (redact your email/username first) — v3.2.4 made the login sequence match the portal's own login page; if you still see this on v3.2.4, the log line helps narrow down what's different.
+- If this persists, please comment on [issue #38](https://github.com/skircr115/ha-amerigas/issues/38) with your log line (redact your email/username first) — on v3.2.4 the integration retries a rejected login once using the portal's own login sequence; if you still see this, the log line helps narrow down what's different.
 
 
 **Service address showing wrong address (Billing address instead of your tank location)** — Fixed in v3.2.0 for some customers. After updating, use `sensor.amerigas_propane_delivery_address` for your tank location. `sensor.amerigas_propane_service_address` reflects the `accountSummaryViewModel` JSON data and is unchanged.

@@ -121,6 +121,17 @@ _XHR_HEADERS: Final[dict[str, str]] = {
     "Sec-Fetch-Site": "same-origin",
 }
 
+# The exact headers v3.2.3 and earlier sent with the login POST. This direct
+# login is tried first because it is known to work for most accounts; in live
+# testing the full browser sequence below was rejected for an account that
+# this direct login works for. See issue #38.
+_DIRECT_LOGIN_HEADERS: Final[dict[str, str]] = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "X-Requested-With": "XMLHttpRequest",
+}
+
 _ACCOUNT_SUMMARY_PATTERN: Final = re.compile(
     r"accountSummaryViewModel\s*=\s*({.*?});", re.DOTALL
 )
@@ -213,20 +224,36 @@ class AmeriGasAPI:
             _LOGGER.debug("Email check failed (%s); continuing without it", err)
 
     async def _get_page(
-        self, session: aiohttp.ClientSession, url: str
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        headers: dict[str, str] | None,
     ) -> tuple[int, str, str]:
         """GET a portal page, following redirects. Returns (status, final URL, body)."""
         async with session.get(
-            url, headers=_NAVIGATE_HEADERS, timeout=self._timeout()
+            url, headers=headers, timeout=self._timeout()
         ) as response:
             return response.status, str(response.url), await response.text()
 
-    async def _async_fetch_dashboard(self) -> tuple[dict[str, Any], str]:
-        """Log in the way the portal's own login page does, then fetch the dashboard."""
-        session = await self._get_session()
+    async def _async_login(
+        self, session: aiohttp.ClientSession, browser_flow: bool
+    ) -> dict[str, Any]:
+        """POST the credentials and return the portal's JSON response.
 
-        await self._prime_login_session(session)
-        await self._validate_email(session)
+        browser_flow=False sends the login exactly as v3.2.3 did: one POST on a
+        fresh session. browser_flow=True first loads the login page and runs
+        its email check, then posts with full browser headers, matching a HAR
+        capture of a real browser login.
+
+        Raises AmeriGasAuthError for a recognized bad-credentials message and
+        AmeriGasLoginBlockedError for any other rejection.
+        """
+        if browser_flow:
+            await self._prime_login_session(session)
+            await self._validate_email(session)
+            headers = _XHR_HEADERS
+        else:
+            headers = _DIRECT_LOGIN_HEADERS
 
         # The login page base64-encodes both values with btoa() before posting
         encoded_email = base64.b64encode(self.username.encode()).decode()
@@ -238,34 +265,66 @@ class AmeriGasAPI:
             'loginViewModel[SAPErrorMessage]': ''
         }
 
-        # Login
         async with session.post(
             API_LOGIN_URL,
             data=login_data,
-            headers=_XHR_HEADERS,
+            headers=headers,
             timeout=self._timeout(),
         ) as response:
             if response.status != 200:
                 raise AmeriGasAuthError(f"Login failed with status {response.status}")
 
             login_result = await response.json(content_type=None)
-            if not login_result.get('success'):
-                error_msg = login_result.get('message', 'Unknown error')
-                error_msg_lower = error_msg.lower()
 
-                if any(phrase in error_msg_lower for phrase in KNOWN_INVALID_CREDENTIAL_PHRASES):
-                    raise AmeriGasAuthError(f"Login failed: {error_msg}")
+        if not login_result.get('success'):
+            error_msg = login_result.get('message', 'Unknown error')
+            error_msg_lower = error_msg.lower()
 
-                # Not a recognized bad-credentials message, e.g. "Sorry, we are
-                # unable to process your request at this time...". Log the raw
-                # message for diagnosis and raise a distinct exception so the
-                # user isn't told their password is wrong. See issue #38.
-                _LOGGER.warning(
-                    "AmeriGas login rejected with an unrecognized message "
-                    "(not a known bad-credentials response): %s",
-                    error_msg,
-                )
-                raise AmeriGasLoginBlockedError(f"Login blocked: {error_msg}")
+            if any(phrase in error_msg_lower for phrase in KNOWN_INVALID_CREDENTIAL_PHRASES):
+                raise AmeriGasAuthError(f"Login failed: {error_msg}")
+
+            # Not a recognized bad-credentials message, e.g. "Sorry, we are
+            # unable to process your request at this time...". Log the raw
+            # message for diagnosis and raise a distinct exception so the
+            # user isn't told their password is wrong. See issue #38.
+            # The direct attempt is retried, so only the final failure warns
+            _LOGGER.log(
+                logging.WARNING if browser_flow else logging.DEBUG,
+                "AmeriGas login (%s) rejected with an unrecognized message "
+                "(not a known bad-credentials response): %s",
+                "full browser sequence" if browser_flow else "direct",
+                error_msg,
+            )
+            raise AmeriGasLoginBlockedError(f"Login blocked: {error_msg}")
+
+        return login_result
+
+    async def _async_fetch_dashboard(self) -> tuple[dict[str, Any], str]:
+        """Log in, then fetch the dashboard.
+
+        v3.2.4: tries the direct login first (v3.2.3 behavior). Only if the
+        portal rejects that with an unrecognized message does it retry once,
+        on a fresh session, with the full browser sequence.
+        """
+        session = await self._get_session()
+        browser_flow = False
+        try:
+            login_result = await self._async_login(session, browser_flow=False)
+        except AmeriGasLoginBlockedError:
+            _LOGGER.info(
+                "Direct login was rejected; retrying once with the login "
+                "page's full request sequence"
+            )
+            await self.close()
+            session = await self._get_session()
+            browser_flow = True
+            login_result = await self._async_login(session, browser_flow=True)
+            _LOGGER.info("Login succeeded with the full browser request sequence")
+
+        # Post-login pages get the same style of headers as the login that
+        # worked: none for the direct login (as in v3.2.3), browser headers
+        # for the full sequence.
+        page_headers = _NAVIGATE_HEADERS if browser_flow else None
 
         # v3.2.4: Follow the redirect the portal asks for, as the browser does.
         # Single-location accounts get /eSign/eSign, which redirects to the
@@ -278,7 +337,7 @@ class AmeriGasAPI:
         final_url = ""
         if redirect_path and not multi_location:
             status, final_url, text = await self._get_page(
-                session, urljoin(API_BASE_URL, redirect_path)
+                session, urljoin(API_BASE_URL, redirect_path), page_headers
             )
             if _is_select_locations(final_url):
                 multi_location = True
@@ -295,7 +354,9 @@ class AmeriGasAPI:
             # Pre-v3.2.4 behavior, and the fallback for anything unexpected.
             # Also tried for multi-location accounts, in case the portal shows
             # a default location's dashboard.
-            status, final_url, text = await self._get_page(session, API_DASHBOARD_URL)
+            status, final_url, text = await self._get_page(
+                session, API_DASHBOARD_URL, page_headers
+            )
             if _is_select_locations(final_url):
                 multi_location = True
             if status == 200 and _ACCOUNT_SUMMARY_PATTERN.search(text):

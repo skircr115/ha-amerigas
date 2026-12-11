@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 A HAR capture of a successful browser login showed the exact sequence the MyAmeriGas login page uses. The integration previously skipped everything except the login POST and then requested `/Dashboard/Dashboard` directly. That works for single-location accounts, but accounts with several service locations are redirected to `/Dashboard/SelectLocationsV1` after login, so the dashboard page has no `accountSummaryViewModel` and setup failed with a misleading "Failed to connect to AmeriGas" error. The #38 reporter's working Playwright login returned exactly that redirect.
 
-**Fix:** The login now mirrors the browser: GET `/Login/Login?BrandId=002` (sets the `.AspNetCore.Session` and load-balancer cookies), POST `/Profile/ValidateEmailExpression`, POST `/Login/Login`, then follow the returned `redirectUrl` (`/eSign/eSign` → dashboard for single-location accounts). If the account is sent to the location picker and the dashboard has no account data, a new `AmeriGasMultipleLocationsError` is raised and the config flow shows a specific `multiple_locations` error. Choosing a location is not supported yet.
+**Fix:** The direct login from v3.2.3 is still tried first. If the portal rejects it with an unrecognized message, the login is retried once, on a fresh session, with the browser's sequence: GET `/Login/Login?BrandId=002` (sets the `.AspNetCore.Session` and load-balancer cookies), POST `/Profile/ValidateEmailExpression`, then POST `/Login/Login` with full browser headers. (Live testing showed that using the browser sequence for every login got a working account rejected, so it is only a fallback.) After login, the integration follows the returned `redirectUrl` (`/eSign/eSign` → dashboard for single-location accounts). If the account is sent to the location picker and the dashboard has no account data, a new `AmeriGasMultipleLocationsError` is raised and the config flow shows a specific `multiple_locations` error. Choosing a location is not supported yet.
 
 **Note:** v3.2.2's notes pointed to v3.2.3 for this work; v3.2.3 only shipped a manifest update. The HAR also showed no anti-forgery token, CAPTCHA, or bot-management service on the login page.
 
@@ -22,9 +22,10 @@ A HAR capture of a successful browser login showed the exact sequence the MyAmer
 
 **`api.py`**
 - Added `AmeriGasMultipleLocationsError(AmeriGasAPIError)`
-- Added `_prime_login_session()` and `_validate_email()`; both are best effort and never block login
+- Added `_async_login()`: direct login first (identical to v3.2.3), then one retry with the browser sequence only on an unrecognized rejection; bad credentials are never retried
+- Added `_prime_login_session()` and `_validate_email()`, used only by the retry; both are best effort and never block login
 - Login POST now follows `redirectUrl`; falls back to `/Dashboard/Dashboard` when there is none or the target has no account data (the pre-v3.2.4 behavior)
-- All portal requests send a full, current Chrome header set (`_CHROME_MAJOR` keeps the version in one place)
+- The browser-sequence retry sends a full, current Chrome header set (`_CHROME_MAJOR` keeps the version in one place); the direct login sends the same headers as v3.2.3
 - Warnings now log the redirect target and final URL when account data is missing
 
 **`config_flow.py` / `strings.json` / `translations/en.json`**
@@ -39,7 +40,7 @@ A HAR capture of a successful browser login showed the exact sequence the MyAmer
 
 ### 🔄 Migration Notes
 
-No breaking changes. Update via HACS and restart. Adds two small requests (login page and email check) per refresh.
+No breaking changes. Update via HACS and restart. Logins that already work make the same requests as v3.2.3, plus following the post-login redirect.
 
 ---
 
