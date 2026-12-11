@@ -16,6 +16,7 @@ from .api import (
     AmeriGasAPIError,
     AmeriGasAuthError,
     AmeriGasLoginBlockedError,
+    AmeriGasMultipleLocationsError,
 )
 from .const import DOMAIN
 
@@ -49,6 +50,11 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
         # AmeriGasAPIError branch below, since AmeriGasLoginBlockedError is a
         # subclass of it. See issue #38.
         raise LoginBlocked from err
+    except AmeriGasMultipleLocationsError as err:
+        # v3.2.4: login worked, but the account has several service locations
+        # and the portal wants one chosen first. Also a subclass of
+        # AmeriGasAPIError, so it must be caught before that branch. See #38.
+        raise MultipleLocations from err
     except AmeriGasAPIError as err:
         raise CannotConnect from err
     finally:
@@ -79,6 +85,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_auth"
             except LoginBlocked:
                 errors["base"] = "login_blocked"
+            except MultipleLocations:
+                errors["base"] = "multiple_locations"
             except Exception:
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
@@ -133,6 +141,8 @@ class OptionsFlow(config_entries.OptionsFlow):
                 errors["base"] = "invalid_auth"
             except LoginBlocked:
                 errors["base"] = "login_blocked"
+            except MultipleLocations:
+                errors["base"] = "multiple_locations"
             except Exception:
                 _LOGGER.exception("Unexpected exception in options flow")
                 errors["base"] = "unknown"
@@ -173,3 +183,8 @@ class LoginBlocked(HomeAssistantError):
     """Error to indicate the login attempt was blocked for a reason other than
     incorrect credentials (most commonly automated-traffic/bot detection on
     AmeriGas's end). Added in v3.2.2 — see issue #38."""
+
+
+class MultipleLocations(HomeAssistantError):
+    """Error to indicate the account has more than one service location,
+    which isn't supported yet. Added in v3.2.4 — see issue #38."""

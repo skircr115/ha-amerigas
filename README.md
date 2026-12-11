@@ -9,7 +9,15 @@
 
 ---
 
-## ✨ What's New in v3.2.2
+## ✨ What's New in v3.2.4
+
+### 🔐 Login Follows the Portal's Own Flow, and Multi-Location Accounts Get a Clear Error (Issue #38)
+
+The integration still logs in the same way v3.2.3 did. If AmeriGas rejects that login with its "unable to process your request" message, it now retries once using the same request sequence as the MyAmeriGas login page: it loads the login page first, runs the page's email check, and posts the login with a full set of browser headers. After login it follows the redirect the portal returns instead of jumping straight to the dashboard.
+
+Accounts with **more than one service location** are sent to a location picker after login instead of the dashboard. Previously this showed up as a misleading **"Failed to connect to AmeriGas"** error. The integration now detects it and says so directly. Picking a location isn't supported yet. If you see this error, please comment on [issue #38](https://github.com/skircr115/ha-amerigas/issues/38).
+
+## What's New in v3.2.2
 
 ### 🐛 Accurate Login Errors — No More False "Invalid Authentication" (Fixes #38)
 
@@ -17,7 +25,7 @@ Some users with **correct** credentials were seeing a generic "Invalid authentic
 
 The integration now checks the portal's actual rejection message. A recognized bad-credentials message (e.g. *"The User ID or password is incorrect"*) still shows **Invalid username or password**. Any other rejection — most commonly AmeriGas's automated-traffic response, *"Sorry, we are unable to process your request at this time"* — now shows a distinct **AmeriGas rejected this login attempt as automated traffic** error instead, so you're not told to re-check a password that may be correct.
 
-This does not fix the underlying automated-traffic rejection itself — see the Troubleshooting section below and the v3.2.3 notes for that work.
+v3.2.4 follows up on this by making the login match the portal's own login page — see above.
 
 ## What's New in v3.2.1
 
@@ -174,11 +182,13 @@ Data refreshes automatically at **00:00, 06:00, 12:00, and 18:00** daily, plus i
 
 ## 🔧 Troubleshooting
 
+**Setup fails with "this account has more than one service location" (v3.2.4+)** — Your login worked, but AmeriGas sends accounts with several locations to a location picker, which the integration can't handle yet. Please comment on [issue #38](https://github.com/skircr115/ha-amerigas/issues/38) so support can be added. On v3.2.3 and earlier this showed up as "Failed to connect to AmeriGas."
+
 **Login fails with "AmeriGas rejected this login attempt as automated traffic" (or, on v3.2.1 and earlier, a generic "Invalid authentication" even with correct credentials)** — AmeriGas's login endpoint occasionally flags non-browser requests as suspicious traffic and rejects them, independent of whether your username/password are correct. This is not a credentials problem. Things to try:
 - Double check your credentials work by logging in directly at myamerigas.com in a normal browser first.
 - Retry adding the integration — this rejection has been reported to be intermittent for some accounts.
 - Check the Home Assistant logs (`custom_components.amerigas`) for the exact message AmeriGas returned; it's logged at `WARNING` level to help with diagnosis.
-- If this persists, please comment on [issue #38](https://github.com/skircr115/ha-amerigas/issues/38) with your log line (redact your email/username first) — ongoing work to make the login request look more like a real browser is tracked there.
+- If this persists, please comment on [issue #38](https://github.com/skircr115/ha-amerigas/issues/38) with your log line (redact your email/username first) — on v3.2.4 the integration retries a rejected login once using the portal's own login sequence; if you still see this, the log line helps narrow down what's different.
 
 
 **Service address showing wrong address (Billing address instead of your tank location)** — Fixed in v3.2.0 for some customers. After updating, use `sensor.amerigas_propane_delivery_address` for your tank location. `sensor.amerigas_propane_service_address` reflects the `accountSummaryViewModel` JSON data and is unchanged.
@@ -243,7 +253,7 @@ entities:
 ## 🔄 Upgrading
 
 ### From any v3.0.x, v3.1.x, or v3.2.x
-No breaking changes, including the v3.2.1 test-coverage patch. Update via HACS and restart. All sensors, entities, and automations continue working without modification.
+No breaking changes, including the v3.2.4 login changes. Update via HACS and restart. All sensors, entities, and automations continue working without modification.
 
 ### From v2.x (pyscript)
 See [MIGRATION.md](MIGRATION.md) for detailed instructions.
