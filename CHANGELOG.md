@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.5] - Unreleased
+
+### 🐛 Bug Fixes
+
+**Lifetime Gallons could be inflated by a missing tank reading.** When the portal returned no tank level (or a decimal such as `45.5`, which failed integer parsing), the level was read as 0%. Lifetime Gallons then counted the entire previous level as consumption, and because it is a `total_increasing` sensor that value stayed in Energy dashboard statistics. On the next good reading the delivery tracker could also mistake the jump back up for a delivery. A missing or unparseable level is now unknown: dependent sensors show unknown, Lifetime Gallons keeps its previous baseline, and delivery detection waits for the next real reading. Decimal and `%`-suffixed levels are now parsed.
+
+**Changing credentials under Configure now takes effect immediately.** The new email and password were saved, but polling kept using the old ones until Home Assistant restarted. The integration now reloads after the change.
+
+**AmeriGas outages are no longer reported as a wrong password.** A non-200 response from the login endpoint (for example a 500 or maintenance page) is now a connection error rather than "Invalid email address or password". The bad-credentials check also no longer treats any message containing "incorrect" as a password failure.
+
+**Lifetime Gallons handled every update twice.** It registered a second coordinator listener on top of the one `CoordinatorEntity` already provides, which double-counted `total_triggers`.
+
+### 🧪 Tests and CI
+
+- Test dependencies are pinned in `requirements_test.txt` (Home Assistant 2026.12.2, Python 3.14)
+- `tests/conftest.py` works around aioresponses 0.7.9 not supporting aiohttp 3.14, which made 12 of 21 tests fail
+- New tests for missing tank levels, login server errors and the options flow reload
+- New `Tests` workflow runs pytest on every push and pull request
+
 ## [3.2.4] - 2026-12-05
 
 ### 🐛 Bug Fix — Login Follows the Portal's Own Flow; Clear Error for Multi-Location Accounts (Issue #38)

@@ -1,4 +1,6 @@
-pytest
-pytest-asyncio
-aioresponses
-homeassistant
+# Pinned so the suite doesn't break when a new release lands; bump together.
+# homeassistant 2026.12 needs Python 3.14.
+homeassistant==2026.12.2
+pytest==9.2.0
+pytest-asyncio==1.5.0
+aioresponses==0.7.9

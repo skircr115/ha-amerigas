@@ -69,7 +69,11 @@ class DeliveryTracker:
             return
 
         tank_size = self.coordinator.data.get("tank_size", 500)
-        tank_level_pct = self.coordinator.data.get("tank_level", 0)
+        tank_level_pct = self.coordinator.data.get("tank_level")
+        if tank_level_pct is None:
+            # No level reading this poll. Skip delivery detection and keep the
+            # previous level, so a missing reading can't look like a fill.
+            return
         tank_level_pct = max(0, min(100, tank_level_pct))
         current_gallons = round(tank_size * (tank_level_pct / 100), 2)
 
@@ -194,7 +198,11 @@ class DeliveryTracker:
         try:
             # Get current tank level (post-delivery)
             tank_size = self.coordinator.data.get("tank_size", 500)
-            tank_level_pct = self.coordinator.data.get("tank_level", 0)
+            tank_level_pct = self.coordinator.data.get("tank_level")
+            if tank_level_pct is None:
+                # Unreachable today (the update handler returns early), kept
+                # so this helper never does arithmetic on a missing level.
+                return
 
             # Bounds check
             tank_level_pct = max(0, min(100, tank_level_pct))

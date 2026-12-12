@@ -224,3 +224,17 @@ async def test_rejected_login_is_classified(message, expected):
 
         with pytest.raises(expected):
             await api.async_get_data()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [500, 503])
+async def test_login_server_error_is_not_bad_credentials(status):
+    """An outage or maintenance page says nothing about the password."""
+    api = AmeriGasAPI("user@example.com", "pw")
+    with aioresponses() as m:
+        m.post(API_LOGIN_URL, status=status, body="<html>maintenance</html>")
+
+        with pytest.raises(AmeriGasAPIError) as excinfo:
+            await api.async_get_data()
+
+        assert not isinstance(excinfo.value, AmeriGasAuthError)

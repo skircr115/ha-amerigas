@@ -211,8 +211,13 @@ class AmeriGasSensorBase(CoordinatorEntity, SensorEntity):
 
     def _calculate_gallons_remaining(self) -> float | None:
         """Calculate gallons remaining from coordinator data."""
+        if not self.coordinator.data:
+            return None
         tank_size = self.coordinator.data.get("tank_size") or DEFAULT_TANK_SIZE
-        percent = self.coordinator.data.get("tank_level") or 0
+        percent = self.coordinator.data.get("tank_level")
+        if percent is None:
+            # No reading from the portal: unknown, not empty
+            return None
 
         # Bounds check
         if percent < 0:
@@ -252,7 +257,9 @@ class AmeriGasSensorBase(CoordinatorEntity, SensorEntity):
             return None, "unknown"
 
         tank_size = self.coordinator.data.get("tank_size") or DEFAULT_TANK_SIZE
-        tank_level = self.coordinator.data.get("tank_level") or 0
+        tank_level = self.coordinator.data.get("tank_level")
+        if tank_level is None:
+            return None, "unknown"
 
         # Bounds check
         if tank_level < 0:
@@ -1219,13 +1226,11 @@ class PropaneLifetimeGallonsSensor(AmeriGasSensorBase, RestoreEntity):
                 except Exception as e:
                     _LOGGER.error(f"Error restoring lifetime sensor attributes: {e}")
 
-        # v3.0.8 FIX: Mark restoration complete BEFORE adding listener
+        # Coordinator updates are already delivered through the listener that
+        # CoordinatorEntity registers in super().async_added_to_hass(); they
+        # are ignored until this flag is set.
         self._restoration_complete = True
         _LOGGER.debug(f"State restoration complete. Lifetime total: {self._lifetime_total} gal")
-
-        self.async_on_remove(
-            self.coordinator.async_add_listener(self._handle_coordinator_update)
-        )
 
         if self.coordinator.last_update_success and self.coordinator.data:
             self._handle_coordinator_update()

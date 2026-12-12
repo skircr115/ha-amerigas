@@ -72,7 +72,7 @@ class AmeriGasMultipleLocationsError(AmeriGasAPIError):
 # out to happen, add the new phrase to this tuple.
 KNOWN_INVALID_CREDENTIAL_PHRASES: Final[tuple[str, ...]] = (
     "user id or password is incorrect",
-    "incorrect",
+    "password is incorrect",
     "invalid credentials",
 )
 
@@ -272,7 +272,9 @@ class AmeriGasAPI:
             timeout=self._timeout(),
         ) as response:
             if response.status != 200:
-                raise AmeriGasAuthError(f"Login failed with status {response.status}")
+                # A server error or maintenance page says nothing about the
+                # credentials, so report it as a connection problem.
+                raise AmeriGasAPIError(f"Login failed with status {response.status}")
 
             login_result = await response.json(content_type=None)
 
@@ -402,6 +404,22 @@ class AmeriGasAPI:
                 return int(value) if value else default
             except (ValueError, TypeError):
                 return default
+
+        def parse_percent(value):
+            """Parse a tank level percentage, or None if missing or unparseable.
+
+            A missing level must stay None rather than defaulting to 0: a false
+            0% reading looks like the tank emptied, which the lifetime sensor
+            would count as real consumption and the delivery tracker would then
+            treat as a delivery on the next good reading.
+            """
+            if value is None:
+                return None
+            try:
+                pct = float(str(value).replace('%', '').strip())
+            except (ValueError, TypeError):
+                return None
+            return max(0, min(100, round(pct)))
 
         def parse_date(date_str):
             """Parse AmeriGas date in multiple formats, always returns timezone-aware datetime.
@@ -540,7 +558,7 @@ class AmeriGasAPI:
 
         return {
             # Tank Info
-            'tank_level': safe_int(account_data.get('ForecastTankLevel'), 0),
+            'tank_level': parse_percent(account_data.get('ForecastTankLevel')),
             'tank_size': safe_int(account_data.get('TankSize'), 0),
             'days_remaining': safe_int(account_data.get('RunOutDays'), 0),
 
