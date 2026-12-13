@@ -359,10 +359,12 @@ Fixes #123
 
 ### Automated Tests
 
-**Run tests:**
+**Run tests** (Python 3.14; the test package pins a matching Home Assistant):
 ```bash
-# Unit tests
-pytest tests/
+pip install -r requirements_test.txt
+
+# Unit tests (also run in CI on every push and pull request)
+pytest
 
 # Type checking
 mypy custom_components/amerigas/

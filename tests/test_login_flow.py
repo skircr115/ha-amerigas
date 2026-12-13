@@ -1,10 +1,19 @@
-"""End-to-end tests for the portal login sequence (v3.2.4, issue #38).
+"""End-to-end tests for the portal login sequence (issue #38).
 
-The portal is mocked with aioresponses using the request/response shapes seen
-in a HAR capture of a real browser login.
+The portal is mocked with Home Assistant's aioclient_mock, using the
+request/response shapes seen in a HAR capture of a real browser login.
 """
+from aiohttp import ClientError
+from aiohttp.http import SERVER_SOFTWARE as AIOHTTP_USER_AGENT
 import pytest
-from aioresponses import aioresponses
+from yarl import URL
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from pytest_homeassistant_custom_component.test_util.aiohttp import (
+    AiohttpClientMocker,
+    AiohttpClientMockResponse,
+)
 
 from custom_components.amerigas.api import (
     AmeriGasAPI,
@@ -29,198 +38,279 @@ DASHBOARD_HTML = (
     "</script></html>"
 )
 PICKER_HTML = "<html><h1>Select a location</h1></html>"
-
-
-def _mock_pre_login(m: aioresponses) -> None:
-    m.get(API_LOGIN_PAGE_URL, status=200, body="<html>login</html>")
-    m.post(API_VALIDATE_EMAIL_URL, status=200, payload=True)
-
-
-def _requests(m: aioresponses) -> list[tuple[str, str]]:
-    return [(method, str(url)) for (method, url) in m.requests]
-
-
+BAD_CREDS_MSG = "The User ID or password is incorrect. Please try again."
 BLOCKED_MSG = (
     "Sorry, we are unable to process your request at this time."
     "Please check back later.We apologize for any inconvenience"
 )
+LOGIN_OK = {"success": True, "redirectUrl": "/eSign/eSign"}
 
 
-@pytest.mark.asyncio
-async def test_direct_login_is_tried_first_and_follows_esign_redirect():
-    """A working direct login (v3.2.3 behavior) must not load the login page
-    or run the email check: doing so got a working account rejected."""
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        m.post(API_LOGIN_URL, payload={"success": True, "redirectUrl": "/eSign/eSign"})
-        m.get(ESIGN_URL, status=302, headers={"Location": "/Dashboard/Dashboard"})
-        m.get(API_DASHBOARD_URL, status=200, body=DASHBOARD_HTML)
-
-        data = await api.async_get_data()
-
-        assert data["tank_level"] == 62
-        assert data["tank_size"] == 500
-        sent = _requests(m)
-        assert sent[0] == ("POST", API_LOGIN_URL)
-        assert ("GET", API_LOGIN_PAGE_URL) not in sent
-        assert ("POST", API_VALIDATE_EMAIL_URL) not in sent
-        assert ("GET", ESIGN_URL) in sent
-        # Same login headers as v3.2.3
-        login_call = m.requests[("POST", __import__("yarl").URL(API_LOGIN_URL))][0]
-        assert login_call.kwargs["headers"]["User-Agent"] == (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        )
-        assert "Referer" not in login_call.kwargs["headers"]
+@pytest.fixture
+async def api(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker) -> AmeriGasAPI:
+    """API client on a Home Assistant session that aioclient_mock answers."""
+    return AmeriGasAPI("user@example.com", "pw", async_create_clientsession(hass))
 
 
-@pytest.mark.asyncio
-async def test_blocked_direct_login_retries_with_browser_sequence():
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        m.post(API_LOGIN_URL, payload={"success": False, "message": BLOCKED_MSG})
-        m.post(API_LOGIN_URL, payload={"success": True, "redirectUrl": "/eSign/eSign"})
-        m.get(ESIGN_URL, status=302, headers={"Location": "/Dashboard/Dashboard"})
-        m.get(API_DASHBOARD_URL, status=200, body=DASHBOARD_HTML)
+def _redirect(method: str, target: str, text: str):
+    """Side effect for a request the portal answers with a redirect.
 
-        data = await api.async_get_data()
+    aiohttp follows redirects itself, so the response the code sees is the
+    target page, with the target as its final URL.
+    """
 
-        assert data["tank_level"] == 62
-        sent = _requests(m)
-        # direct login, then the browser order: login page, email check, login
-        assert sent[0] == ("POST", API_LOGIN_URL)
-        assert sent[1] == ("GET", API_LOGIN_PAGE_URL)
-        assert sent[2] == ("POST", API_VALIDATE_EMAIL_URL)
-        assert len(m.requests[("POST", __import__("yarl").URL(API_LOGIN_URL))]) == 2
+    async def side_effect(*_):
+        return AiohttpClientMockResponse(method, URL(target), text=text)
+
+    return side_effect
 
 
-@pytest.mark.asyncio
-async def test_blocked_twice_raises_login_blocked():
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        m.post(API_LOGIN_URL, payload={"success": False, "message": BLOCKED_MSG})
-        _mock_pre_login(m)
-        m.post(API_LOGIN_URL, payload={"success": False, "message": BLOCKED_MSG})
+def _login_responses(*payloads: dict):
+    """Side effect that answers successive login POSTs with these payloads."""
+    remaining = list(payloads)
 
-        with pytest.raises(AmeriGasLoginBlockedError):
-            await api.async_get_data()
+    async def side_effect(*_):
+        return AiohttpClientMockResponse("post", URL(API_LOGIN_URL), json=remaining.pop(0))
+
+    return side_effect
 
 
-@pytest.mark.asyncio
-async def test_bad_credentials_are_not_retried():
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        m.post(
-            API_LOGIN_URL,
-            payload={"success": False, "message": "The User ID or password is incorrect. Please try again."},
-        )
-
-        with pytest.raises(AmeriGasAuthError):
-            await api.async_get_data()
-        assert _requests(m) == [("POST", API_LOGIN_URL)]
+def _sent(aioclient_mock: AiohttpClientMocker) -> list[tuple[str, str]]:
+    return [(method.upper(), str(url)) for method, url, _, _ in aioclient_mock.mock_calls]
 
 
-@pytest.mark.asyncio
-async def test_browser_retry_still_works_when_priming_steps_fail():
+def _headers_of(aioclient_mock: AiohttpClientMocker, method: str, url: str) -> list[dict]:
+    return [
+        headers
+        for m, u, _, headers in aioclient_mock.mock_calls
+        if m.upper() == method and str(u) == url
+    ]
+
+
+def _mock_esign_to_dashboard(aioclient_mock: AiohttpClientMocker) -> None:
+    aioclient_mock.get(
+        ESIGN_URL, side_effect=_redirect("get", API_DASHBOARD_URL, DASHBOARD_HTML)
+    )
+
+
+def _mock_pre_login(aioclient_mock: AiohttpClientMocker) -> None:
+    aioclient_mock.get(API_LOGIN_PAGE_URL, text="<html>login</html>")
+    aioclient_mock.post(API_VALIDATE_EMAIL_URL, json=True)
+
+
+async def test_direct_login_is_tried_first_and_follows_esign_redirect(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A working direct login must not load the login page or run the email
+    check: doing so got a working account rejected."""
+    aioclient_mock.post(API_LOGIN_URL, json=LOGIN_OK)
+    _mock_esign_to_dashboard(aioclient_mock)
+
+    data = await api.async_get_data()
+
+    assert data["tank_level"] == 62
+    assert data["tank_size"] == 500
+    assert _sent(aioclient_mock) == [("POST", API_LOGIN_URL), ("GET", ESIGN_URL)]
+    # Same login headers as v3.2.3
+    (login_headers,) = _headers_of(aioclient_mock, "POST", API_LOGIN_URL)
+    assert login_headers["User-Agent"] == (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    )
+    assert "Referer" not in login_headers
+    # Pages keep the plain aiohttp User-Agent, not Home Assistant's default
+    (page_headers,) = _headers_of(aioclient_mock, "GET", ESIGN_URL)
+    assert page_headers == {"User-Agent": AIOHTTP_USER_AGENT}
+
+
+async def test_each_login_starts_without_old_cookies(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The session is long-lived, so cookies from the last poll are dropped."""
+    api._session.cookie_jar.update_cookies(
+        {".AspNetCore.Session": "stale"}, URL(BASE)
+    )
+    cookies_at_login = []
+
+    async def login(*_):
+        cookies_at_login.append(len(api._session.cookie_jar))
+        return AiohttpClientMockResponse("post", URL(API_LOGIN_URL), json=LOGIN_OK)
+
+    aioclient_mock.post(API_LOGIN_URL, side_effect=login)
+    _mock_esign_to_dashboard(aioclient_mock)
+
+    await api.async_get_data()
+
+    assert cookies_at_login == [0]
+
+
+async def test_blocked_direct_login_retries_with_browser_sequence(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(
+        API_LOGIN_URL,
+        side_effect=_login_responses({"success": False, "message": BLOCKED_MSG}, LOGIN_OK),
+    )
+    _mock_pre_login(aioclient_mock)
+    _mock_esign_to_dashboard(aioclient_mock)
+
+    data = await api.async_get_data()
+
+    assert data["tank_level"] == 62
+    # direct login, then the browser order: login page, email check, login
+    assert _sent(aioclient_mock)[:4] == [
+        ("POST", API_LOGIN_URL),
+        ("GET", API_LOGIN_PAGE_URL),
+        ("POST", API_VALIDATE_EMAIL_URL),
+        ("POST", API_LOGIN_URL),
+    ]
+    # The retry sends full browser headers
+    _, retry_headers = _headers_of(aioclient_mock, "POST", API_LOGIN_URL)
+    assert retry_headers["Referer"] == API_LOGIN_PAGE_URL
+
+
+async def test_blocked_twice_raises_login_blocked(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(API_LOGIN_URL, json={"success": False, "message": BLOCKED_MSG})
+    _mock_pre_login(aioclient_mock)
+
+    with pytest.raises(AmeriGasLoginBlockedError):
+        await api.async_get_data()
+
+    assert _sent(aioclient_mock).count(("POST", API_LOGIN_URL)) == 2
+
+
+async def test_bad_credentials_are_not_retried(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(API_LOGIN_URL, json={"success": False, "message": BAD_CREDS_MSG})
+
+    with pytest.raises(AmeriGasAuthError):
+        await api.async_get_data()
+
+    assert _sent(aioclient_mock) == [("POST", API_LOGIN_URL)]
+
+
+async def test_browser_retry_still_works_when_priming_steps_fail(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
     """Login page and email check are best effort: failures must not block login."""
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        m.post(API_LOGIN_URL, payload={"success": False, "message": BLOCKED_MSG})
-        m.get(API_LOGIN_PAGE_URL, status=500)
-        m.post(API_VALIDATE_EMAIL_URL, exception=__import__("aiohttp").ClientError("boom"))
-        m.post(API_LOGIN_URL, payload={"success": True, "redirectUrl": "/eSign/eSign"})
-        m.get(ESIGN_URL, status=302, headers={"Location": "/Dashboard/Dashboard"})
-        m.get(API_DASHBOARD_URL, status=200, body=DASHBOARD_HTML)
+    aioclient_mock.post(
+        API_LOGIN_URL,
+        side_effect=_login_responses({"success": False, "message": BLOCKED_MSG}, LOGIN_OK),
+    )
+    aioclient_mock.get(API_LOGIN_PAGE_URL, status=500)
+    aioclient_mock.post(API_VALIDATE_EMAIL_URL, exc=ClientError("boom"))
+    _mock_esign_to_dashboard(aioclient_mock)
 
-        data = await api.async_get_data()
-        assert data["tank_level"] == 62
+    data = await api.async_get_data()
+
+    assert data["tank_level"] == 62
 
 
-@pytest.mark.asyncio
-async def test_missing_redirect_url_falls_back_to_dashboard():
+async def test_missing_redirect_url_falls_back_to_dashboard(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
     """Pre-v3.2.4 behavior is kept when the portal gives no redirectUrl."""
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        m.post(API_LOGIN_URL, payload={"success": True})
-        m.get(API_DASHBOARD_URL, status=200, body=DASHBOARD_HTML)
+    aioclient_mock.post(API_LOGIN_URL, json={"success": True})
+    aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
 
-        data = await api.async_get_data()
-        assert data["tank_level"] == 62
+    data = await api.async_get_data()
 
-
-@pytest.mark.asyncio
-async def test_unexpected_redirect_page_falls_back_to_dashboard():
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        m.post(API_LOGIN_URL, payload={"success": True, "redirectUrl": "/Notice/Terms"})
-        m.get(f"{BASE}/Notice/Terms", status=200, body="<html>terms</html>")
-        m.get(API_DASHBOARD_URL, status=200, body=DASHBOARD_HTML)
-
-        data = await api.async_get_data()
-        assert data["tank_level"] == 62
+    assert data["tank_level"] == 62
 
 
-@pytest.mark.asyncio
-async def test_multi_location_raises_clear_error():
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        _mock_pre_login(m)
-        m.post(
-            API_LOGIN_URL,
-            payload={"success": True, "redirectUrl": "/Dashboard/SelectLocationsV1"},
-        )
-        # Dashboard sends a multi-location account back to the picker
-        m.get(API_DASHBOARD_URL, status=302, headers={"Location": "/Dashboard/SelectLocationsV1"})
-        m.get(SELECT_URL, status=200, body=PICKER_HTML)
+async def test_unexpected_redirect_page_falls_back_to_dashboard(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(API_LOGIN_URL, json={"success": True, "redirectUrl": "/Notice/Terms"})
+    aioclient_mock.get(f"{BASE}/Notice/Terms", text="<html>terms</html>")
+    aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
 
-        with pytest.raises(AmeriGasMultipleLocationsError):
-            await api.async_get_data()
+    data = await api.async_get_data()
+
+    assert data["tank_level"] == 62
 
 
-@pytest.mark.asyncio
-async def test_multi_location_uses_dashboard_if_portal_shows_one():
+async def test_multi_location_raises_clear_error(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(
+        API_LOGIN_URL, json={"success": True, "redirectUrl": "/Dashboard/SelectLocationsV1"}
+    )
+    # Dashboard sends a multi-location account back to the picker
+    aioclient_mock.get(
+        API_DASHBOARD_URL, side_effect=_redirect("get", SELECT_URL, PICKER_HTML)
+    )
+
+    with pytest.raises(AmeriGasMultipleLocationsError):
+        await api.async_get_data()
+
+
+async def test_multi_location_uses_dashboard_if_portal_shows_one(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
     """If the dashboard loads anyway (e.g. a default location), use it."""
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        _mock_pre_login(m)
-        m.post(
-            API_LOGIN_URL,
-            payload={"success": True, "redirectUrl": "/Dashboard/SelectLocationsV1"},
-        )
-        m.get(API_DASHBOARD_URL, status=200, body=DASHBOARD_HTML)
+    aioclient_mock.post(
+        API_LOGIN_URL, json={"success": True, "redirectUrl": "/Dashboard/SelectLocationsV1"}
+    )
+    aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
 
-        data = await api.async_get_data()
-        assert data["tank_level"] == 62
+    data = await api.async_get_data()
+
+    assert data["tank_level"] == 62
 
 
-@pytest.mark.asyncio
-async def test_dashboard_without_account_data_raises_api_error():
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        m.post(API_LOGIN_URL, payload={"success": True, "redirectUrl": "/eSign/eSign"})
-        m.get(ESIGN_URL, status=200, body="<html>nothing</html>")
-        m.get(API_DASHBOARD_URL, status=200, body="<html>nothing</html>")
+async def test_dashboard_without_account_data_raises_api_error(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(API_LOGIN_URL, json=LOGIN_OK)
+    aioclient_mock.get(ESIGN_URL, text="<html>nothing</html>")
+    aioclient_mock.get(API_DASHBOARD_URL, text="<html>nothing</html>")
 
-        with pytest.raises(AmeriGasAPIError) as exc:
-            await api.async_get_data()
-        assert not isinstance(exc.value, AmeriGasMultipleLocationsError)
+    with pytest.raises(AmeriGasAPIError) as exc:
+        await api.async_get_data()
+
+    assert not isinstance(exc.value, AmeriGasMultipleLocationsError)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("message", "expected"),
     [
-        ("The User ID or password is incorrect. Please try again.", AmeriGasAuthError),
+        (BAD_CREDS_MSG, AmeriGasAuthError),
         (
             "Sorry, we are unable to process your request at this time. Please check back later.",
             AmeriGasLoginBlockedError,
         ),
     ],
 )
-async def test_rejected_login_is_classified(message, expected):
-    api = AmeriGasAPI("user@example.com", "pw")
-    with aioresponses() as m:
-        m.post(API_LOGIN_URL, payload={"success": False, "message": message}, repeat=True)
-        _mock_pre_login(m)
+async def test_rejected_login_is_classified(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker, message, expected
+) -> None:
+    aioclient_mock.post(API_LOGIN_URL, json={"success": False, "message": message})
+    _mock_pre_login(aioclient_mock)
 
-        with pytest.raises(expected):
-            await api.async_get_data()
+    with pytest.raises(expected):
+        await api.async_get_data()
+
+
+@pytest.mark.parametrize("status", [500, 503])
+async def test_login_server_error_is_not_bad_credentials(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker, status
+) -> None:
+    """An outage or maintenance page says nothing about the password."""
+    aioclient_mock.post(API_LOGIN_URL, status=status, text="<html>maintenance</html>")
+
+    with pytest.raises(AmeriGasAPIError) as excinfo:
+        await api.async_get_data()
+
+    assert not isinstance(excinfo.value, AmeriGasAuthError)
+
+
+async def test_network_error_is_api_error(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(API_LOGIN_URL, exc=ClientError("connection reset"))
+
+    with pytest.raises(AmeriGasAPIError):
+        await api.async_get_data()

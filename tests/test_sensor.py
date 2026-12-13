@@ -27,9 +27,10 @@ def test_calculate_gallons_remaining_bounds():
     coordinator.data = {"tank_size": 100, "tank_level": 105}
     assert sensor._calculate_gallons_remaining() == 100.0
 
-    # 5. Test normal bounds check for missing percent defaults to 0
+    # 5. A missing level is unknown, not empty: treating it as 0% made the
+    #    lifetime sensor count the whole tank as consumption
     coordinator.data = {"tank_size": 100, "tank_level": None}
-    assert sensor._calculate_gallons_remaining() == 0.0
+    assert sensor._calculate_gallons_remaining() is None
 
     # 6. Test normal bounds check for missing tank_size defaults to 500 (from const DEFAULT_TANK_SIZE)
     # The default is 500, but we test the general logic that it falls back to something valid
