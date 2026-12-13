@@ -17,12 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 **Lifetime Gallons handled every update twice.** It registered a second coordinator listener on top of the one `CoordinatorEntity` already provides, which double-counted `total_triggers`.
 
+### 🔧 Technical Changes
+
+- The API client now uses a Home Assistant-managed aiohttp session (`async_create_clientsession`) with its own cookie jar instead of creating and closing a session on every poll. Cookies are cleared before each login, so every login still starts clean, and Home Assistant closes the session when the entry unloads. Portal page requests on the direct login path still send the plain aiohttp User-Agent they always did.
+
 ### 🧪 Tests and CI
 
-- Test dependencies are pinned in `requirements_test.txt` (Home Assistant 2026.12.2, Python 3.14)
-- `tests/conftest.py` works around aioresponses 0.7.9 not supporting aiohttp 3.14, which made 12 of 21 tests fail
-- New tests for missing tank levels, login server errors and the options flow reload
+- Tests now use `pytest-homeassistant-custom-component`, which pins Home Assistant and all test dependencies to one HA release, and Home Assistant's own `aioclient_mock` instead of aioresponses (which had stopped working with aiohttp 3.14 and made 12 of 21 tests fail)
+- New tests for missing tank levels, login server errors, cookie clearing, and the config and options flows (including the reload after a credential change)
 - New `Tests` workflow runs pytest on every push and pull request
+- Dependabot opens a PR when a new Home Assistant test release is published
 
 ## [3.2.4] - 2026-12-05
 

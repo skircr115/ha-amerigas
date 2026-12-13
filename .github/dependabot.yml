@@ -1,0 +1,17 @@
+version: 2
+updates:
+  # Opens a PR when pytest-homeassistant-custom-component publishes a release
+  # for a newer Home Assistant version; the Tests workflow runs on it.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    labels:
+      - dependencies

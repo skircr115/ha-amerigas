@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import aiohttp
+from aiohttp.http import SERVER_SOFTWARE as AIOHTTP_USER_AGENT
 import base64
 import json
 import logging
@@ -145,25 +146,27 @@ def _is_select_locations(url: Any) -> bool:
 class AmeriGasAPI:
     """API client for AmeriGas customer portal."""
 
-    def __init__(self, username: str, password: str) -> None:
-        """Initialize the API client."""
+    def __init__(
+        self, username: str, password: str, session: aiohttp.ClientSession
+    ) -> None:
+        """Initialize the API client.
+
+        The session comes from Home Assistant (async_create_clientsession),
+        which owns it and closes it when the config entry unloads. It must be
+        a dedicated session, not HA's shared one, because the portal's login
+        cookies live in its cookie jar.
+        """
         self.username = username
         self.password = password
-        self._session: aiohttp.ClientSession | None = None
+        self._session = session
 
-    async def _get_session(self) -> aiohttp.ClientSession:
-        """Get or create aiohttp session."""
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
-            _LOGGER.debug("Created new aiohttp session")
-        return self._session
+    def _start_fresh_login(self) -> None:
+        """Drop cookies from any earlier login, so every login starts clean.
 
-    async def close(self) -> None:
-        """Close the aiohttp session."""
-        if self._session and not self._session.closed:
-            await self._session.close()
-            _LOGGER.debug("Closed aiohttp session")
-            self._session = None
+        Before v3.2.5 each fetch used a brand-new aiohttp session; clearing
+        the cookie jar keeps that behavior on a long-lived session.
+        """
+        self._session.cookie_jar.clear()
 
     async def async_get_data(self) -> dict[str, Any]:
         """Fetch data from AmeriGas portal."""
@@ -180,9 +183,6 @@ class AmeriGasAPI:
         except json.JSONDecodeError as err:
             _LOGGER.error(f"JSON parsing error: {err}")
             raise AmeriGasAPIError(f"JSON parsing error: {err}") from err
-        finally:
-            # Close session after each fetch to prevent unclosed connection warnings
-            await self.close()
 
     def _timeout(self) -> aiohttp.ClientTimeout:
         return aiohttp.ClientTimeout(total=API_TIMEOUT)
@@ -240,8 +240,8 @@ class AmeriGasAPI:
     ) -> dict[str, Any]:
         """POST the credentials and return the portal's JSON response.
 
-        browser_flow=False sends the login exactly as v3.2.3 did: one POST on a
-        fresh session. browser_flow=True first loads the login page and runs
+        browser_flow=False sends the login exactly as v3.2.3 did: one POST with
+        fresh cookies. browser_flow=True first loads the login page and runs
         its email check, then posts with full browser headers, matching a HAR
         capture of a real browser login.
 
@@ -306,9 +306,10 @@ class AmeriGasAPI:
 
         v3.2.4: tries the direct login first (v3.2.3 behavior). Only if the
         portal rejects that with an unrecognized message does it retry once,
-        on a fresh session, with the full browser sequence.
+        with fresh cookies, using the full browser sequence.
         """
-        session = await self._get_session()
+        session = self._session
+        self._start_fresh_login()
         browser_flow = False
         try:
             login_result = await self._async_login(session, browser_flow=False)
@@ -317,8 +318,7 @@ class AmeriGasAPI:
                 "Direct login was rejected; retrying once with the login "
                 "page's full request sequence"
             )
-            await self.close()
-            session = await self._get_session()
+            self._start_fresh_login()
             browser_flow = True
             login_result = await self._async_login(session, browser_flow=True)
             _LOGGER.info("Login succeeded with the full browser request sequence")
@@ -326,7 +326,11 @@ class AmeriGasAPI:
         # Post-login pages get the same style of headers as the login that
         # worked: none for the direct login (as in v3.2.3), browser headers
         # for the full sequence.
-        page_headers = _NAVIGATE_HEADERS if browser_flow else None
+        # Home Assistant sessions send a "HomeAssistant/..." User-Agent by
+        # default; the direct path keeps the plain aiohttp one it always sent.
+        page_headers = (
+            _NAVIGATE_HEADERS if browser_flow else {"User-Agent": AIOHTTP_USER_AGENT}
+        )
 
         # v3.2.4: Follow the redirect the portal asks for, as the browser does.
         # Single-location accounts get /eSign/eSign, which redirects to the

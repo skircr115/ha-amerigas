@@ -26,7 +26,7 @@ from custom_components.amerigas.sensor import (
     ],
 )
 def test_tank_level_parsing(raw, expected):
-    api = AmeriGasAPI("user@example.com", "pw")
+    api = AmeriGasAPI("user@example.com", "pw", MagicMock())
     data = api._parse_account_data({"ForecastTankLevel": raw})
     assert data["tank_level"] == expected
 
