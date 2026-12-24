@@ -9,14 +9,15 @@
 
 ---
 
-## ✨ What's New in v3.2.5
+## ✨ What's New in v3.2.6
 
-- **Lifetime Gallons no longer jumps when AmeriGas sends no tank level.** A missing level was read as 0%, which counted the whole tank as used. The tank level now shows as unknown, and Lifetime Gallons and delivery detection skip that update. Decimal levels such as `45.5` are now read correctly too.
-- **New credentials take effect right away.** Saving them under Configure now reloads the integration, so you don't need to restart Home Assistant.
-- **AmeriGas outages are no longer reported as a wrong password.** A failed response from the login page now shows "Failed to connect to AmeriGas" instead.
+- **Usage is right as soon as your tank is filled.** Used Since Last Delivery now counts from the tank level measured after the fill, instead of waiting for AmeriGas to post the delivery gallons. It applies from your next delivery.
+- **Deliveries made while Home Assistant is off or restarting are now detected.**
+- **Sensor glitches are no longer mistaken for deliveries**, such as a level that drops to 0% and comes back.
 
 ### Recent releases
 
+- **v3.2.5:** A missing tank level no longer adds a full tank to Lifetime Gallons. New credentials take effect right away, and AmeriGas outages are no longer reported as a wrong password.
 - **v3.2.4:** If AmeriGas rejects a login with "unable to process your request", the integration retries once using the website's full login sequence. Accounts with more than one service location now get a clear error; [they aren't supported yet](https://github.com/skircr115/ha-amerigas/issues/38).
 - **v3.2.2:** Logins that AmeriGas blocks as automated traffic are no longer reported as "Invalid authentication".
 - **v3.2.0:** Added a Delivery Address sensor for customers whose billing address differs from their tank location.
@@ -111,46 +112,39 @@ If your password changes, go to **Settings → Devices & Services → AmeriGas �
 
 The integration uses two independent triggers to detect a delivery:
 
-**Trigger 1 — Level jump:** Fires when the tank level rises by 10 gallons or more between two updates. The pre-delivery level is the last reading before the jump.
+**Trigger 1 — Level jump:** Fires when the tank level rises by 10 gallons or more between two updates (2.5% of the tank size on tanks over 400 gallons). The integration saves the level before the rise and the level after it. Rises that continue within 24 hours count as the same delivery.
 
-**Trigger 2 — Date change:** Fires when the last delivery date changes. If the level jump already captured the delivery, this only confirms it. Otherwise it calculates `pre_delivery = current_level - last_delivery_gallons`. If the portal has updated the date but not the gallons yet, the integration waits until the gallons change.
+**Trigger 2 — Date change:** Fires when AmeriGas posts a newer delivery date. If the level jump already captured the delivery, this only confirms it. Otherwise it calculates `pre_delivery = current_level - last_delivery_gallons`. If the gallons haven't changed yet, or are more than the tank holds, the integration waits up to 3 days for AmeriGas's data to catch up.
 
-Both triggers compare one update with the next, so a delivery made while Home Assistant is off or restarting can be missed. Updates with no tank level are skipped (v3.2.5+).
+The last reading is saved, so a delivery made while Home Assistant is off is detected at the next start (v3.2.6+). Updates with no tank level are skipped. A sudden drop that comes back within a week, or a rise that falls straight back, is treated as a sensor glitch.
 
-The captured level is stored in `number.amerigas_propane_pre_delivery_tank_level`. All consumption sensors use it and recalculate immediately when it changes:
+The pre-delivery level is shown in `number.amerigas_propane_pre_delivery_tank_level`. All consumption sensors recalculate when it changes.
 
+**Example (level jump):** usage depends only on the tank monitor.
 ```
-Used since delivery = (pre-delivery level + last delivery gallons) - current level
-```
+Level before the fill:  145 gal
+Level after the fill:   400 gal
 
-The starting level is capped at the tank size.
-
-**Example (level jump):**
-```
-Pre-delivery level:   145 gal    ← last reading before the jump
-Delivery amount:      255.9 gal  ← from AmeriGas
-Starting level:       400.9 gal
-
-Used since delivery:  400.9 - 395 (current) = 5.9 gal
+Used since delivery:    400 - 395 (current) = 5 gal
 ```
 
-**Example (date change):**
+**Example (date change, or a level you set yourself):** the starting level is capped at the tank size.
 ```
 Level after delivery: 420 gal
 Delivery amount:      255.9 gal  ← from AmeriGas
 Pre-delivery level:   164.1 gal  ← 420 - 255.9
 
-Used since delivery:  420 - 395 (current) = 25 gal
+Used since delivery:  (164.1 + 255.9) - 395 (current) = 25 gal
 ```
 
-AmeriGas can take a day or more to post the delivery amount. Until it does, Used Since Last Delivery is based on the previous delivery's gallons and can be wrong. The sensor's `accuracy` and `calculation_method` attributes show how its value was worked out. If no pre-delivery level has been captured yet, the sensor uses an estimate.
+AmeriGas can take a day or more to post the delivery amount. This doesn't affect deliveries detected by a level jump (v3.2.6+). The sensor's `accuracy` and `calculation_method` attributes show how its value was worked out. If no delivery has been captured yet, the sensor uses an estimate.
 
 ---
 
 ## 🛠️ Manual Services
 
 ### `amerigas.set_pre_delivery_level`
-Manually set the pre-delivery level — useful for a delivery made before you installed the integration, or if auto-capture missed one.
+Manually set the pre-delivery level — useful for a delivery made before you installed the integration, or if auto-capture missed one. This replaces any level captured for the current delivery.
 
 ```yaml
 action: amerigas.set_pre_delivery_level
@@ -189,7 +183,7 @@ Data refreshes automatically at **00:00, 06:00, 12:00, and 18:00** daily, plus i
 
 **Service address showing wrong address (Billing address instead of your tank location)** — Fixed in v3.2.0 for some customers. After updating, use `sensor.amerigas_propane_delivery_address` for your tank location. `sensor.amerigas_propane_service_address` reflects the `accountSummaryViewModel` JSON data and is unchanged.
 
-**Sensors show wrong values right after a delivery** — If the integration was not running at delivery time (e.g. you just installed it, or Home Assistant was restarting), the delivery may not have been detected. Set the pre-delivery level manually: `amerigas.set_pre_delivery_level` with the tank level in gallons immediately before the delivery. Sensors recalculate immediately. They also depend on the delivery gallons from AmeriGas, which can take a day or more to appear.
+**Sensors show wrong values right after a delivery** — Before v3.2.6, usage depended on the delivery gallons from AmeriGas, which can take a day or more to appear. After updating, usage is correct from the next delivery the integration detects. For a delivery it missed, for example one made before you installed it, set the pre-delivery level manually: `amerigas.set_pre_delivery_level` with the tank level in gallons immediately before the delivery. Sensors recalculate immediately, using AmeriGas's delivery gallons.
 
 **Cost per gallon looks wrong after a delivery** — Expected until the invoice is paid. The integration uses `account_balance` or `amount_due` as the cost basis when `last_payment_date` predates `last_delivery_date`. Once payment is recorded, it reverts to the standard calculation, which divides your last payment by the last delivery's gallons. A payment for something else, such as tank rental, will skew the result ([issue #22](https://github.com/skircr115/ha-amerigas/issues/22)).
 
@@ -249,7 +243,7 @@ entities:
 ## 🔄 Upgrading
 
 ### From any v3.0.x, v3.1.x, or v3.2.x
-No breaking changes, including in v3.2.5. Update via HACS and restart. All sensors, entities, and automations continue working without modification.
+No breaking changes, including in v3.2.6. Update via HACS and restart. All sensors, entities, and automations continue working without modification.
 
 ### From v2.x (pyscript)
 See [MIGRATION.md](MIGRATION.md) for detailed instructions.

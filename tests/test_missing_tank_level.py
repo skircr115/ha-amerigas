@@ -62,7 +62,7 @@ def test_delivery_tracker_ignores_missing_reading():
     coordinator = MagicMock()
     tracker = DeliveryTracker(MagicMock(), coordinator, "test_entry")
 
-    with patch.object(tracker, "_store_delivery_levels") as store:
+    with patch.object(tracker, "_capture_from_level") as store:
         for level in (60, None, 60):
             coordinator.data = {"tank_size": 500, "tank_level": level}
             tracker._handle_coordinator_update()

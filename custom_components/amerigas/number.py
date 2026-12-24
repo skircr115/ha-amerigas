@@ -19,5 +19,5 @@ async def async_setup_entry(
     coordinator = data["coordinator"]
     
     async_add_entities([
-        PreDeliveryLevelNumber(coordinator, entry),
+        PreDeliveryLevelNumber(coordinator, entry, data["tracker"]),
     ])
