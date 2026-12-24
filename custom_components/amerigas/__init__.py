@@ -12,11 +12,12 @@ from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import AmeriGasAPI
 from .const import DOMAIN
-from .delivery_tracker import DeliveryTracker
+from .delivery_tracker import STORAGE_VERSION, DeliveryTracker, storage_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -88,6 +89,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     
     # Set up delivery tracker for automatic pre-delivery level capture
     tracker = DeliveryTracker(hass, coordinator, entry.entry_id)
+    await tracker.async_start()
     
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = {
@@ -172,6 +174,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         # Clean up the cron subscription (HA closes the API session itself)
         data = hass.data[DOMAIN].pop(entry.entry_id)
+        await data["tracker"].async_stop()
         
         # Unsubscribe from cron schedule
         if unsub_cron := data.get("unsub_cron"):
@@ -184,3 +187,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.services.async_remove(DOMAIN, SERVICE_REFRESH_DATA)
     
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the stored delivery state when the account is removed."""
+    await Store(hass, STORAGE_VERSION, storage_key(entry.entry_id)).async_remove()

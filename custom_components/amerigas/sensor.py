@@ -34,6 +34,7 @@ from .const import (
     DEFAULT_TANK_SIZE,
     NOISE_THRESHOLD_GALLONS,
 )
+from .delivery_tracker import DeliveryTracker
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -148,66 +149,38 @@ class AmeriGasSensorBase(CoordinatorEntity, SensorEntity):
         except Exception as e:
             _LOGGER.debug(f"Could not set up pre-delivery level listener: {e}")
 
+    def _get_tracker(self) -> DeliveryTracker | None:
+        """Get this account's delivery tracker, which owns the captured levels."""
+        if getattr(self, "hass", None) is None:
+            return None
+        return self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}).get("tracker")
+
     def _get_pre_delivery_level(self) -> float | None:
-        """Get the pre-delivery level from the number entity.
-
-        v3.0.7: Centralized helper method for all sensors to use.
-        Returns the auto-captured pre-delivery level if available,
-        or None if not found or not set.
-        """
-        if not hasattr(self, 'hass') or self.hass is None:
-            return None
-
-        # Use cached entity ID if available (set in async_added_to_hass)
-        if hasattr(self, '_pre_delivery_entity_id') and self._pre_delivery_entity_id:
-            if state := self.hass.states.get(self._pre_delivery_entity_id):
-                try:
-                    value = float(state.state)
-                    if value > 0:
-                        return value
-                except (ValueError, TypeError):
-                    pass
-            return None
-
-        # Fallback: search entity registry (for sensors that haven't been added to hass yet)
-        try:
-            from homeassistant.helpers import entity_registry as er
-
-            entity_reg = er.async_get(self.hass)
-
-            target_id = entity_reg.async_get_entity_id(
-                "number", DOMAIN, f"{self._entry_id}_pre_delivery_level"
-            )
-
-            if target_id:
-                if state := self.hass.states.get(target_id):
-                    try:
-                        value = float(state.state)
-                        if value > 0:
-                            return value
-                    except (ValueError, TypeError):
-                        pass
-        except Exception as e:
-            _LOGGER.debug(f"Could not get pre-delivery level: {e}")
-
-        return None
+        """Get the pre-delivery level, or None if there isn't one."""
+        tracker = self._get_tracker()
+        return (tracker.pre_delivery_level or None) if tracker else None
 
     def _get_post_fill_gallons(self) -> float | None:
-        """Get the post-fill tank monitor reading stored by DeliveryTracker.
+        """Get the tank monitor reading taken right after the last fill.
 
-        v3.1.1: Set by the level-jump trigger in DeliveryTracker when a
-        delivery is detected via tank monitor telemetry. Represents the actual
-        tank level immediately after a fill — the only baseline guaranteed to
-        be accurate regardless of what the delivery slip or API report.
-
-        Returns None when not available (date-change-only path or manual set),
-        in which case _calculate_used_since_delivery falls back to
-        pre_delivery_level + last_delivery_gallons (v3.1.0 behaviour).
+        None when the fill wasn't seen in the tank level or the pre-delivery
+        level was set by hand. _calculate_used_since_delivery then falls back
+        to pre_delivery_level + last_delivery_gallons.
         """
-        if not hasattr(self, 'hass') or self.hass is None:
-            return None
-        value = self.hass.data.get(DOMAIN, {}).get("post_fill_gallons", 0.0)
-        return value if value and value > 0 else None
+        tracker = self._get_tracker()
+        return (tracker.post_fill_gallons or None) if tracker else None
+
+    def _get_usage_start_date(self) -> datetime | None:
+        """Get the date that "used since delivery" counts from.
+
+        AmeriGas can post a delivery a day or more after the tank level shows
+        it. Until then its date belongs to the previous delivery, and dividing
+        the new usage by those days would give an average near zero.
+        """
+        tracker = self._get_tracker()
+        if tracker and (fill_time := tracker.unposted_fill_time):
+            return fill_time
+        return self.coordinator.data.get("last_delivery_date")
 
     def _calculate_gallons_remaining(self) -> float | None:
         """Calculate gallons remaining from coordinator data."""
@@ -314,7 +287,7 @@ class AmeriGasSensorBase(CoordinatorEntity, SensorEntity):
 
         v3.0.7: Now uses _calculate_used_since_delivery which includes pre-delivery level.
         """
-        last_date = self.coordinator.data.get("last_delivery_date")
+        last_date = self._get_usage_start_date()
         if not last_date:
             return None
 
@@ -805,7 +778,7 @@ class PropaneDailyAverageUsageSensor(AmeriGasSensorBase):
     @property
     def available(self) -> bool:
         """Return availability."""
-        last_date = self.coordinator.data.get("last_delivery_date")
+        last_date = self._get_usage_start_date()
         if not last_date:
             return False
 
@@ -817,7 +790,7 @@ class PropaneDailyAverageUsageSensor(AmeriGasSensorBase):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return extra attributes."""
-        last_date = self.coordinator.data.get("last_delivery_date")
+        last_date = self._get_usage_start_date()
         used, method = self._calculate_used_since_delivery()
 
         attrs = {

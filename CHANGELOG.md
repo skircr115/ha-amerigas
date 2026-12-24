@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.6] - Unreleased
+
+### 🐛 Bug Fixes
+
+**Used Since Last Delivery now uses the tank level measured after the fill.** When the tank level jumped, the integration saved the level after the fill and then cleared it again while saving the pre-delivery level. Usage fell back to AmeriGas's delivery gallons, which can be a day or more behind, so the sensor could be off by many gallons after a delivery. Daily Average Usage, Days Until Empty, Energy Consumption and Cost Since Last Delivery were affected too. Lifetime Gallons and Lifetime Energy were not. The fix applies from the next detected delivery.
+
+**Deliveries made while Home Assistant is off or restarting are now detected.** The last reading is stored on disk, and the startup reading is compared with it. Previously the first update after a restart was only used as a starting point.
+
+**Daily Average Usage and Days Until Empty no longer use the previous delivery's date after a fill.** Until AmeriGas posts the new delivery, they count from the day the fill was seen in the tank level.
+
+**Delivery detection handles unusual data:**
+- A reading taken while the tank is being filled no longer becomes the pre-delivery level
+- A sensor dropout (for example 70% → 0% → 70%) or a brief spike is no longer treated as a delivery
+- A corrected tank size is no longer treated as a delivery
+- On tanks over 400 gallons, the level must rise by at least 2.5% of the tank size, because AmeriGas reports whole percents and one step on a 1,000 gallon tank is already 10 gallons
+- Delivery gallons that arrive late no longer replace levels measured by the tank monitor
+- If AmeriGas posts a delivery before the tank monitor reports it, the integration waits up to 3 days for the level to rise
+- Two deliveries in a row with exactly the same gallons are detected, after 3 days
+- Delivery dates that go backwards or lie in the future are ignored
+- With two AmeriGas accounts, the accounts no longer overwrite each other's after-fill level
+
+### 🔧 Technical Changes
+
+- `DeliveryTracker` now owns the captured levels and saves them, with its comparison baseline, in Home Assistant's storage. The number entity shows the pre-delivery level and lets you override it. A pre-delivery level saved by an earlier version is kept. The stored data is deleted when you remove the integration.
+- The services are now removed when the last account is unloaded, so after a reload they act on the current connection rather than the old one
+
+### 🧪 Tests
+
+- New `tests/test_delivery_tracker.py` runs the whole integration through normal deliveries, restarts, and the cases above
+
 ## [3.2.5] - 2026-12-24
 
 ### 🐛 Bug Fixes
