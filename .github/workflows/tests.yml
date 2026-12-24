@@ -19,6 +19,11 @@ jobs:
           cache: pip
           cache-dependency-path: requirements_test.txt
       - name: Install test dependencies
-        run: pip install -r requirements_test.txt
+        # The second install moves Home Assistant's indirect dependencies to the
+        # versions that release pins. Unpinned, they drift and break the test plugin.
+        run: |
+          pip install -r requirements_test.txt
+          constraints=$(python -c "import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / 'package_constraints.txt')")
+          pip install -r requirements_test.txt -c "$constraints"
       - name: Run tests
         run: python -m pytest -q

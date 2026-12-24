@@ -363,6 +363,10 @@ Fixes #123
 ```bash
 pip install -r requirements_test.txt
 
+# Move Home Assistant's indirect dependencies to the versions it pins
+constraints=$(python -c "import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / 'package_constraints.txt')")
+pip install -r requirements_test.txt -c "$constraints"
+
 # Unit tests (also run in CI on every push and pull request)
 pytest
 
