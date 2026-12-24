@@ -6,6 +6,7 @@ from aiohttp.http import SERVER_SOFTWARE as AIOHTTP_USER_AGENT
 import base64
 import json
 import logging
+import math
 import re
 from datetime import datetime
 from typing import Any, Final
@@ -471,6 +472,45 @@ class AmeriGasAPI:
                 _LOGGER.warning(f"Could not parse date '{date_str}': {e}")
                 return None
 
+        def parse_billing_activity(running_balance):
+            """Return (bills, oldest activity date) from the account activity list.
+
+            Each bill is {"id", "date", "amount"}. The portal doesn't say what a
+            bill is for, and only includes the most recent activity. The oldest
+            date is None when there is no usable activity.
+            """
+            activities = (
+                running_balance.get('Activities')
+                if isinstance(running_balance, dict) else None
+            )
+            bills = []
+            dates = []
+            for item in activities if isinstance(activities, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                activity_date = parse_date(item.get('Date'))
+                if activity_date is None:
+                    continue
+                day = dt_util.as_local(activity_date).date()
+                dates.append(day)
+                if str(item.get('Activity')).strip().casefold() != 'bill issued':
+                    continue
+                # Credits are negative ("-$1.00" or "($1.00)", which doesn't parse)
+                amount = safe_float(item.get('Amount'), 0.0)
+                if not math.isfinite(amount) or amount <= 0:
+                    continue
+                document = str(item.get('DocumentNumber') or '').strip()
+                bills.append({
+                    'id': document or f"{day.isoformat()}/{amount:.2f}",
+                    'date': day,
+                    'amount': amount,
+                })
+            return bills, min(dates, default=None)
+
+        bills, billing_activity_since = parse_billing_activity(
+            account_data.get('runningBalanceViewModel')
+        )
+
         # Extract delivery data
         my_orders = account_data.get('myOrdersViewModel', {})
         one_click = my_orders.get('OneClickOrderViewModel', {}) if my_orders else {}
@@ -513,7 +553,7 @@ class AmeriGasAPI:
         next_delivery_date = parse_date(next_delivery_date_raw)
 
         # v3.0.12: Parse payment terms days from human-readable string e.g. "Due within 1 day".
-        # Used by the payment correlation window in _calculate_cost_per_gallon() to determine
+        # Used by DeliveryCostTracker, when no bill list is available, to determine
         # whether last_payment_date is plausibly for a propane delivery vs an unrelated charge
         # such as an annual tank rental fee. Falls back to 30 days if missing or unparseable.
         payment_terms_str = account_data.get('PaymentTermsUpDate', '')
@@ -573,6 +613,8 @@ class AmeriGasAPI:
             'last_payment_amount': safe_float(account_data.get('LastPaymentAmount'), 0.0),
             'payment_terms': payment_terms_str,
             'payment_terms_days': payment_terms_days,
+            'bills': bills,
+            'billing_activity_since': billing_activity_since,
 
             # Tank Monitor
             'last_tank_reading': last_tank_reading,

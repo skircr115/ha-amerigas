@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### 🐛 Bug Fixes
+
+**Cost per gallon is no longer skewed by tank rental and other charges (Issue #22).** The price was the last payment divided by the last delivery's gallons, whatever the payment was for. It now uses the delivery's own bill, from the recent bills AmeriGas includes in the dashboard page, and saves it so that later bills and payments don't change it. Until a new delivery's bill is posted, the previous delivery's price is kept. A bill that would more than double or halve the price is treated as something else. Cost Per Cubic Foot, Cost Since Last Delivery and Estimated Refill Cost use the same price. If no bill or payment fits the delivery, the price is now unknown instead of wrong.
+
+### ✨ New
+
+- **Price Per Gallon Override** number entity: replaces the calculated price when set; `0` returns to automatic. For bills that combine a delivery with other charges, and for budget or pre-buy plans.
+- Cost Per Gallon has a `price_source` attribute that shows where the price came from.
+
 ## [3.2.5] - 2026-12-24
 
 ### 🐛 Bug Fixes

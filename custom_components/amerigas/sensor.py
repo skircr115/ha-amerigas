@@ -18,6 +18,7 @@ from homeassistant.const import (
     UnitOfVolumeFlowRate,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -34,6 +35,7 @@ from .const import (
     DEFAULT_TANK_SIZE,
     NOISE_THRESHOLD_GALLONS,
 )
+from .delivery_cost import DeliveryCostTracker, signal_price_updated
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +47,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up AmeriGas sensors based on a config entry."""
     coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    cost_tracker = hass.data[DOMAIN][entry.entry_id]["cost_tracker"]
 
     # Base sensors from API
     sensors: list[SensorEntity] = [
@@ -73,10 +76,10 @@ async def async_setup_entry(
         PropaneEnergyConsumptionSensor(coordinator, entry.entry_id),
         PropaneDailyAverageUsageSensor(coordinator, entry.entry_id),
         PropaneDaysUntilEmptySensor(coordinator, entry.entry_id),
-        PropaneCostPerGallonSensor(coordinator, entry.entry_id),
-        PropaneCostPerCubicFootSensor(coordinator, entry.entry_id),
-        PropaneCostSinceDeliverySensor(coordinator, entry.entry_id),
-        PropaneEstimatedRefillCostSensor(coordinator, entry.entry_id),
+        PropaneCostPerGallonSensor(coordinator, entry.entry_id, cost_tracker),
+        PropaneCostPerCubicFootSensor(coordinator, entry.entry_id, cost_tracker),
+        PropaneCostSinceDeliverySensor(coordinator, entry.entry_id, cost_tracker),
+        PropaneEstimatedRefillCostSensor(coordinator, entry.entry_id, cost_tracker),
         PropaneDaysSinceDeliverySensor(coordinator, entry.entry_id),
         PropaneDaysRemainingDifferenceSensor(coordinator, entry.entry_id),
     ])
@@ -330,39 +333,35 @@ class AmeriGasSensorBase(CoordinatorEntity, SensorEntity):
 
         return round(used / days, 2)
 
+
+class PropaneCostSensorBase(AmeriGasSensorBase):
+    """Base class for sensors that use the price per gallon."""
+
+    def __init__(
+        self,
+        coordinator: DataUpdateCoordinator,
+        entry_id: str,
+        cost_tracker: DeliveryCostTracker,
+    ) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator, entry_id)
+        self._cost_tracker = cost_tracker
+
+    async def async_added_to_hass(self) -> None:
+        """Recalculate when the price override changes."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                signal_price_updated(self._entry_id),
+                self.async_write_ha_state,
+            )
+        )
+
     def _calculate_cost_per_gallon(self) -> float | None:
-        """Calculate cost per gallon from coordinator data.
-
-        If last_payment_date predates last_delivery_date, the payment on record
-        is for a prior delivery cycle. Use account_balance (preferred) or
-        amount_due as the numerator instead, since that reflects what is owed
-        for the current delivery.
-        """
-        delivery = self.coordinator.data.get("last_delivery_gallons") or 0
-        if delivery <= 0:
-            return None
-
-        last_payment_date = self.coordinator.data.get("last_payment_date")
-        last_delivery_date = self.coordinator.data.get("last_delivery_date")
-
-        if (
-            last_payment_date
-            and last_delivery_date
-            and last_payment_date < last_delivery_date
-        ):
-            # Payment predates delivery — use outstanding balance for current delivery cost.
-            account_balance = self.coordinator.data.get("account_balance") or 0
-            amount_due = self.coordinator.data.get("amount_due") or 0
-            numerator = account_balance if account_balance > 0 else amount_due
-            if numerator <= 0:
-                return None
-            return round(numerator / delivery, 2)
-
-        # Payment is current — use last payment amount as normal.
-        payment = self.coordinator.data.get("last_payment_amount") or 0
-        if payment <= 0:
-            return None
-        return round(payment / delivery, 2)
+        """Return the price per gallon. See DeliveryCostTracker."""
+        price = self._cost_tracker.price
+        return None if price is None else round(price, 2)
 
 
 # =============================================================================
@@ -904,7 +903,7 @@ class PropaneDaysUntilEmptySensor(AmeriGasSensorBase):
         return attrs
 
 
-class PropaneCostPerGallonSensor(AmeriGasSensorBase):
+class PropaneCostPerGallonSensor(PropaneCostSensorBase):
     """Cost per gallon sensor with v2.1.0 improvements."""
 
     _attr_name = "Cost Per Gallon"
@@ -922,10 +921,15 @@ class PropaneCostPerGallonSensor(AmeriGasSensorBase):
     def available(self) -> bool:
         """Return availability."""
         delivery = self.coordinator.data.get("last_delivery_gallons") or 0
-        return delivery > 0
+        return delivery > 0 or self._cost_tracker.price is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return where the price came from."""
+        return {"price_source": self._cost_tracker.source}
 
 
-class PropaneCostPerCubicFootSensor(AmeriGasSensorBase):
+class PropaneCostPerCubicFootSensor(PropaneCostSensorBase):
     """Cost per cubic foot sensor."""
 
     _attr_name = "Cost Per Cubic Foot"
@@ -948,10 +952,10 @@ class PropaneCostPerCubicFootSensor(AmeriGasSensorBase):
     def available(self) -> bool:
         """Return availability."""
         delivery = self.coordinator.data.get("last_delivery_gallons") or 0
-        return delivery > 0
+        return delivery > 0 or self._cost_tracker.price is not None
 
 
-class PropaneCostSinceDeliverySensor(AmeriGasSensorBase):
+class PropaneCostSinceDeliverySensor(PropaneCostSensorBase):
     """Cost since delivery sensor.
 
     v3.0.7: Uses centralized _calculate_used_since_delivery() helper.
@@ -1000,7 +1004,7 @@ class PropaneCostSinceDeliverySensor(AmeriGasSensorBase):
         return attrs
 
 
-class PropaneEstimatedRefillCostSensor(AmeriGasSensorBase):
+class PropaneEstimatedRefillCostSensor(PropaneCostSensorBase):
     """Estimated refill cost sensor.
 
     v3.0.7: Uses centralized helpers for consistent calculations.

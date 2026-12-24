@@ -12,10 +12,12 @@ from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import AmeriGasAPI
 from .const import DOMAIN
+from .delivery_cost import STORAGE_VERSION, DeliveryCostTracker, storage_key
 from .delivery_tracker import DeliveryTracker
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,11 +49,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Assistant closes it automatically when the entry unloads.
     api = AmeriGasAPI(username, password, async_create_clientsession(hass))
     
+    cost_tracker = DeliveryCostTracker(hass, entry.entry_id)
+    await cost_tracker.async_load()
+
     async def async_update_data():
         """Fetch data from AmeriGas."""
         _LOGGER.debug("Starting scheduled data update from AmeriGas API")
         try:
             data = await api.async_get_data()
+            await cost_tracker.async_update(data)
             _LOGGER.info("Successfully updated data from AmeriGas API")
             return data
         except Exception as err:
@@ -93,6 +99,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id] = {
         "coordinator": coordinator,
         "tracker": tracker,
+        "cost_tracker": cost_tracker,
         "api": api,
         "unsub_cron": unsub_cron,  # Store for cleanup on unload
     }
@@ -165,6 +172,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete saved delivery prices when the integration is removed."""
+    await Store(hass, STORAGE_VERSION, storage_key(entry.entry_id)).async_remove()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

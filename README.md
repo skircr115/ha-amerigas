@@ -91,6 +91,8 @@ If your password changes, go to **Settings → Devices & Services → AmeriGas �
 
 **Lifetime sensors (2):** Lifetime Gallons, Lifetime Energy (for Energy Dashboard)
 
+**Configuration entity (1):** Price Per Gallon Override number entity — replaces the calculated price when set, `0` for automatic
+
 **Diagnostic entity (1):** Pre-Delivery Tank Level number entity — auto-captured on each delivery, manually adjustable
 
 > Entity IDs in this README are the ones a new installation creates, such as `sensor.amerigas_propane_tank_level`. Yours may differ if you renamed them or upgraded from an older setup.
@@ -147,6 +149,28 @@ AmeriGas can take a day or more to post the delivery amount. Until it does, Used
 
 ---
 
+## 💲 How Cost Per Gallon Works
+
+The integration divides a delivery's own bill by the gallons delivered. It uses the first bill AmeriGas issued on the delivery date or in the 14 days after it, and remembers it, so a later tank rental bill or payment doesn't change the price.
+
+AmeriGas doesn't say what each bill is for. If a bill would make the price less than half or more than double the previous delivery's, the integration treats it as something else and keeps the previous price. If the next delivery's bill confirms the new price, it is accepted.
+
+The `price_source` attribute on the Cost Per Gallon sensor shows where the price came from:
+
+| `price_source` | Meaning |
+|---|---|
+| `delivery_bill` | The last delivery's bill |
+| `previous_delivery` | An earlier delivery's price, because the last delivery's bill hasn't been found |
+| `payment` | A payment made soon after the delivery, because AmeriGas's list of recent bills doesn't go back to it |
+| `account_balance` | What you owe, because AmeriGas sent no bills and the delivery isn't paid yet |
+| `manual` | The price you set |
+
+If none of these is available, the price is unknown.
+
+**Setting the price yourself:** Enter a price in `number.amerigas_propane_price_per_gallon_override` to replace the calculated one. This helps if a rental fee is on the same bill as a delivery, or if you're on a budget or pre-buy plan. The price stays in use, including for later deliveries, until you set it back to `0`.
+
+---
+
 ## 🛠️ Manual Services
 
 ### `amerigas.set_pre_delivery_level`
@@ -191,7 +215,7 @@ Data refreshes automatically at **00:00, 06:00, 12:00, and 18:00** daily, plus i
 
 **Sensors show wrong values right after a delivery** — If the integration was not running at delivery time (e.g. you just installed it, or Home Assistant was restarting), the delivery may not have been detected. Set the pre-delivery level manually: `amerigas.set_pre_delivery_level` with the tank level in gallons immediately before the delivery. Sensors recalculate immediately. They also depend on the delivery gallons from AmeriGas, which can take a day or more to appear.
 
-**Cost per gallon looks wrong after a delivery** — Expected until the invoice is paid. The integration uses `account_balance` or `amount_due` as the cost basis when `last_payment_date` predates `last_delivery_date`. Once payment is recorded, it reverts to the standard calculation, which divides your last payment by the last delivery's gallons. A payment for something else, such as tank rental, will skew the result ([issue #22](https://github.com/skircr115/ha-amerigas/issues/22)).
+**Cost per gallon looks wrong or doesn't change after a delivery** — See [How Cost Per Gallon Works](#-how-cost-per-gallon-works). Until AmeriGas posts the new bill, the sensor keeps the previous delivery's price. Check its `price_source` attribute, and set `number.amerigas_propane_price_per_gallon_override` if AmeriGas's billing doesn't fit your account.
 
 **Need to update your password?** — Use Settings → Devices & Services → AmeriGas → Configure (v3.1.0+). No reinstall required.
 
