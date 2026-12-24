@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import aiohttp
+from aiohttp.http import SERVER_SOFTWARE as AIOHTTP_USER_AGENT
 import base64
 import json
 import logging
@@ -72,7 +73,7 @@ class AmeriGasMultipleLocationsError(AmeriGasAPIError):
 # out to happen, add the new phrase to this tuple.
 KNOWN_INVALID_CREDENTIAL_PHRASES: Final[tuple[str, ...]] = (
     "user id or password is incorrect",
-    "incorrect",
+    "password is incorrect",
     "invalid credentials",
 )
 
@@ -145,25 +146,27 @@ def _is_select_locations(url: Any) -> bool:
 class AmeriGasAPI:
     """API client for AmeriGas customer portal."""
 
-    def __init__(self, username: str, password: str) -> None:
-        """Initialize the API client."""
+    def __init__(
+        self, username: str, password: str, session: aiohttp.ClientSession
+    ) -> None:
+        """Initialize the API client.
+
+        The session comes from Home Assistant (async_create_clientsession),
+        which owns it and closes it when the config entry unloads. It must be
+        a dedicated session, not HA's shared one, because the portal's login
+        cookies live in its cookie jar.
+        """
         self.username = username
         self.password = password
-        self._session: aiohttp.ClientSession | None = None
+        self._session = session
 
-    async def _get_session(self) -> aiohttp.ClientSession:
-        """Get or create aiohttp session."""
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
-            _LOGGER.debug("Created new aiohttp session")
-        return self._session
+    def _start_fresh_login(self) -> None:
+        """Drop cookies from any earlier login, so every login starts clean.
 
-    async def close(self) -> None:
-        """Close the aiohttp session."""
-        if self._session and not self._session.closed:
-            await self._session.close()
-            _LOGGER.debug("Closed aiohttp session")
-            self._session = None
+        Before v3.2.5 each fetch used a brand-new aiohttp session; clearing
+        the cookie jar keeps that behavior on a long-lived session.
+        """
+        self._session.cookie_jar.clear()
 
     async def async_get_data(self) -> dict[str, Any]:
         """Fetch data from AmeriGas portal."""
@@ -180,9 +183,6 @@ class AmeriGasAPI:
         except json.JSONDecodeError as err:
             _LOGGER.error(f"JSON parsing error: {err}")
             raise AmeriGasAPIError(f"JSON parsing error: {err}") from err
-        finally:
-            # Close session after each fetch to prevent unclosed connection warnings
-            await self.close()
 
     def _timeout(self) -> aiohttp.ClientTimeout:
         return aiohttp.ClientTimeout(total=API_TIMEOUT)
@@ -240,8 +240,8 @@ class AmeriGasAPI:
     ) -> dict[str, Any]:
         """POST the credentials and return the portal's JSON response.
 
-        browser_flow=False sends the login exactly as v3.2.3 did: one POST on a
-        fresh session. browser_flow=True first loads the login page and runs
+        browser_flow=False sends the login exactly as v3.2.3 did: one POST with
+        fresh cookies. browser_flow=True first loads the login page and runs
         its email check, then posts with full browser headers, matching a HAR
         capture of a real browser login.
 
@@ -272,7 +272,9 @@ class AmeriGasAPI:
             timeout=self._timeout(),
         ) as response:
             if response.status != 200:
-                raise AmeriGasAuthError(f"Login failed with status {response.status}")
+                # A server error or maintenance page says nothing about the
+                # credentials, so report it as a connection problem.
+                raise AmeriGasAPIError(f"Login failed with status {response.status}")
 
             login_result = await response.json(content_type=None)
 
@@ -304,9 +306,10 @@ class AmeriGasAPI:
 
         v3.2.4: tries the direct login first (v3.2.3 behavior). Only if the
         portal rejects that with an unrecognized message does it retry once,
-        on a fresh session, with the full browser sequence.
+        with fresh cookies, using the full browser sequence.
         """
-        session = await self._get_session()
+        session = self._session
+        self._start_fresh_login()
         browser_flow = False
         try:
             login_result = await self._async_login(session, browser_flow=False)
@@ -315,8 +318,7 @@ class AmeriGasAPI:
                 "Direct login was rejected; retrying once with the login "
                 "page's full request sequence"
             )
-            await self.close()
-            session = await self._get_session()
+            self._start_fresh_login()
             browser_flow = True
             login_result = await self._async_login(session, browser_flow=True)
             _LOGGER.info("Login succeeded with the full browser request sequence")
@@ -324,7 +326,11 @@ class AmeriGasAPI:
         # Post-login pages get the same style of headers as the login that
         # worked: none for the direct login (as in v3.2.3), browser headers
         # for the full sequence.
-        page_headers = _NAVIGATE_HEADERS if browser_flow else None
+        # Home Assistant sessions send a "HomeAssistant/..." User-Agent by
+        # default; the direct path keeps the plain aiohttp one it always sent.
+        page_headers = (
+            _NAVIGATE_HEADERS if browser_flow else {"User-Agent": AIOHTTP_USER_AGENT}
+        )
 
         # v3.2.4: Follow the redirect the portal asks for, as the browser does.
         # Single-location accounts get /eSign/eSign, which redirects to the
@@ -402,6 +408,22 @@ class AmeriGasAPI:
                 return int(value) if value else default
             except (ValueError, TypeError):
                 return default
+
+        def parse_percent(value):
+            """Parse a tank level percentage, or None if missing or unparseable.
+
+            A missing level must stay None rather than defaulting to 0: a false
+            0% reading looks like the tank emptied, which the lifetime sensor
+            would count as real consumption and the delivery tracker would then
+            treat as a delivery on the next good reading.
+            """
+            if value is None:
+                return None
+            try:
+                pct = float(str(value).replace('%', '').strip())
+            except (ValueError, TypeError):
+                return None
+            return max(0, min(100, round(pct)))
 
         def parse_date(date_str):
             """Parse AmeriGas date in multiple formats, always returns timezone-aware datetime.
@@ -540,7 +562,7 @@ class AmeriGasAPI:
 
         return {
             # Tank Info
-            'tank_level': safe_int(account_data.get('ForecastTankLevel'), 0),
+            'tank_level': parse_percent(account_data.get('ForecastTankLevel')),
             'tank_size': safe_int(account_data.get('TankSize'), 0),
             'days_remaining': safe_int(account_data.get('RunOutDays'), 0),
 

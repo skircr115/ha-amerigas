@@ -10,6 +10,7 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import (
     AmeriGasAPI,
@@ -36,7 +37,9 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     Called from both the initial setup flow and the options flow so that
     credential validation logic only lives in one place.
     """
-    api = AmeriGasAPI(data[CONF_USERNAME], data[CONF_PASSWORD])
+    # Short-lived session just for this check, closed below
+    session = async_create_clientsession(hass, auto_cleanup=False)
+    api = AmeriGasAPI(data[CONF_USERNAME], data[CONF_PASSWORD], session)
 
     try:
         # Attempt to fetch data to validate credentials
@@ -58,8 +61,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     except AmeriGasAPIError as err:
         raise CannotConnect from err
     finally:
-        # Ensure API session is closed after validation
-        await api.close()
+        await session.close()
     
     # Return info that you want to store in the config entry.
     return {"title": "AmeriGas Propane"}
@@ -147,11 +149,14 @@ class OptionsFlow(config_entries.OptionsFlow):
                 _LOGGER.exception("Unexpected exception in options flow")
                 errors["base"] = "unknown"
             else:
-                # Update the config entry data with the new credentials.
-                # This takes effect on the next coordinator refresh without
-                # requiring a full HA restart.
+                # Save the new credentials, then reload the entry. The API
+                # client is built once at setup with the old credentials, so
+                # without a reload they would only apply after a restart.
                 self.hass.config_entries.async_update_entry(
                     self.config_entry, data=user_input
+                )
+                self.hass.config_entries.async_schedule_reload(
+                    self.config_entry.entry_id
                 )
                 return self.async_create_entry(title="", data={})
 

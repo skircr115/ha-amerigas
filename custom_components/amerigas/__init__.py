@@ -10,6 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -42,7 +43,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     username = entry.data[CONF_USERNAME]
     password = entry.data[CONF_PASSWORD]
     
-    api = AmeriGasAPI(username, password)
+    # A dedicated session (own cookie jar). Created during setup, so Home
+    # Assistant closes it automatically when the entry unloads.
+    api = AmeriGasAPI(username, password, async_create_clientsession(hass))
     
     async def async_update_data():
         """Fetch data from AmeriGas."""
@@ -90,7 +93,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id] = {
         "coordinator": coordinator,
         "tracker": tracker,
-        "api": api,  # Store API for cleanup on unload
+        "api": api,
         "unsub_cron": unsub_cron,  # Store for cleanup on unload
     }
     
@@ -161,34 +164,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     
-    # Register cleanup on shutdown
-    async def _async_close_session(event):
-        """Close API session on shutdown."""
-        if api and not api._session.closed if api._session else False:
-            await api.close()
-            _LOGGER.debug("API session closed on HA shutdown")
-    
-    entry.async_on_unload(
-        hass.bus.async_listen_once("homeassistant_stop", _async_close_session)
-    )
-    
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        # Close API session and clean up cron subscription
+        # Clean up the cron subscription (HA closes the API session itself)
         data = hass.data[DOMAIN].pop(entry.entry_id)
         
         # Unsubscribe from cron schedule
         if unsub_cron := data.get("unsub_cron"):
             unsub_cron()
             _LOGGER.debug("Cron schedule unsubscribed on integration unload")
-        
-        if api := data.get("api"):
-            await api.close()
-            _LOGGER.debug("API session closed on integration unload")
         
         # Unregister services if no other instances are running
         if not hass.data[DOMAIN]:

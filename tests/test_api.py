@@ -1,4 +1,6 @@
 """Tests for AmeriGas API client."""
+from unittest.mock import MagicMock
+
 import pytest
 
 from custom_components.amerigas.api import (
@@ -14,11 +16,13 @@ def test_amerigas_api_init():
     username = "test_user@example.com"
     password = "secure_password"
 
-    api = AmeriGasAPI(username, password)
+    session = MagicMock()
+
+    api = AmeriGasAPI(username, password, session)
 
     assert api.username == username
     assert api.password == password
-    assert api._session is None
+    assert api._session is session
 
 
 def _classify(message: str) -> type[Exception]:

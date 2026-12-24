@@ -1,4 +1,3 @@
-pytest
-pytest-asyncio
-aioresponses
-homeassistant
+# pytest-homeassistant-custom-component pins Home Assistant and every test
+# dependency (pytest, aiohttp, ...) to match one HA release. Dependabot bumps it.
+pytest-homeassistant-custom-component==0.13.375
