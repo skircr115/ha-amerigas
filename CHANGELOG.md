@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### 🐛 Bug Fixes
+
+**Refreshes could time out right after a successful login.** Since v3.2.4 the integration followed the portal's login redirect to `/eSign/eSign`, which only forwards to the dashboard but took 23 seconds in a browser capture, with another 10 for the dashboard. Both shared one 45-second limit. The dashboard is now requested directly, as before v3.2.4, and the redirect is followed only if the dashboard has no account data. Pages after login now have 90 seconds, and a timed-out page is retried once.
+
+**Timeouts now have an error message.** They were logged as "Error communicating with AmeriGas:" with nothing after the colon, and setup showed "unknown error" instead of "Failed to connect".
+
 ## [3.2.5] - 2026-12-24
 
 ### 🐛 Bug Fixes

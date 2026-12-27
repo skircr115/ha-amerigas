@@ -25,6 +25,10 @@ API_DASHBOARD_URL: Final = "https://www.myamerigas.com/Dashboard/Dashboard"
 # Path fragment of the location picker that multi-location accounts are sent to
 SELECT_LOCATIONS_PATH: Final = "/dashboard/selectlocations"
 API_TIMEOUT: Final = 45 #seconds; increase if you have a slow connection (or AmeriGas is slow)
+# Pages after login are much slower than the login itself (about 10 seconds for
+# the dashboard and 23 for /eSign/eSign in the HAR capture), so they get longer.
+API_PAGE_TIMEOUT: Final = 90  # seconds, including any redirects
+API_PAGE_ATTEMPTS: Final = 2  # tries per page when the portal times out
 
 # Sensor Keys
 TANK_LEVEL: Final = "tank_level"

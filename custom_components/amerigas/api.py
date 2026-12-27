@@ -18,6 +18,8 @@ from .const import (
     API_DASHBOARD_URL,
     API_LOGIN_PAGE_URL,
     API_LOGIN_URL,
+    API_PAGE_ATTEMPTS,
+    API_PAGE_TIMEOUT,
     API_TIMEOUT,
     API_VALIDATE_EMAIL_URL,
     SELECT_LOCATIONS_PATH,
@@ -177,6 +179,10 @@ class AmeriGasAPI:
             # Parse and return clean data
             return self._parse_account_data(account_data, dashboard_html)
 
+        except TimeoutError as err:
+            # str() of a timeout is empty, so say what happened. Must come before
+            # ClientError: some aiohttp timeouts are both.
+            raise AmeriGasAPIError("Timed out waiting for the AmeriGas portal") from err
         except aiohttp.ClientError as err:
             _LOGGER.error(f"Network error: {err}")
             raise AmeriGasAPIError(f"Network error: {err}") from err
@@ -229,11 +235,26 @@ class AmeriGasAPI:
         url: str,
         headers: dict[str, str] | None,
     ) -> tuple[int, str, str]:
-        """GET a portal page, following redirects. Returns (status, final URL, body)."""
-        async with session.get(
-            url, headers=headers, timeout=self._timeout()
-        ) as response:
-            return response.status, str(response.url), await response.text()
+        """GET a portal page, following redirects. Returns (status, final URL, body).
+
+        A timed-out request is tried again on the same login, because the next
+        scheduled refresh is hours away.
+        """
+        timeout = aiohttp.ClientTimeout(total=API_PAGE_TIMEOUT)
+        for attempt in range(1, API_PAGE_ATTEMPTS + 1):
+            try:
+                async with session.get(url, headers=headers, timeout=timeout) as response:
+                    return response.status, str(response.url), await response.text()
+            except TimeoutError as err:
+                _LOGGER.debug(
+                    "%s timed out after %s seconds (attempt %s of %s)",
+                    url, API_PAGE_TIMEOUT, attempt, API_PAGE_ATTEMPTS,
+                )
+                last_error = err
+        raise AmeriGasAPIError(
+            f"{url} did not respond within {API_PAGE_TIMEOUT} seconds "
+            f"({API_PAGE_ATTEMPTS} attempts)"
+        ) from last_error
 
     async def _async_login(
         self, session: aiohttp.ClientSession, browser_flow: bool
@@ -332,42 +353,36 @@ class AmeriGasAPI:
             _NAVIGATE_HEADERS if browser_flow else {"User-Agent": AIOHTTP_USER_AGENT}
         )
 
-        # v3.2.4: Follow the redirect the portal asks for, as the browser does.
-        # Single-location accounts get /eSign/eSign, which redirects to the
-        # dashboard; multi-location accounts get /Dashboard/SelectLocationsV1.
         redirect_path = login_result.get('redirectUrl') or ''
         _LOGGER.debug("Login succeeded; portal redirect target: %s", redirect_path or "(none)")
         multi_location = _is_select_locations(redirect_path)
 
-        dashboard_text: str | None = None
-        final_url = ""
-        if redirect_path and not multi_location:
+        # Request the dashboard directly. Single-location accounts are told to
+        # go to /eSign/eSign, which only redirects to the dashboard but can take
+        # longer to answer than the dashboard itself, so it is skipped. Also
+        # tried for multi-location accounts, in case the portal shows a default
+        # location's dashboard.
+        status, final_url, text = await self._get_page(
+            session, API_DASHBOARD_URL, page_headers
+        )
+        multi_location = multi_location or _is_select_locations(final_url)
+        match = _ACCOUNT_SUMMARY_PATTERN.search(text) if status == 200 else None
+
+        if match is None and redirect_path and not multi_location:
+            # Fall back to the page the portal asked for, as a browser does.
+            _LOGGER.debug(
+                "Dashboard request ended at %s (status %s) without account data; "
+                "following the login redirect to %s",
+                final_url, status, redirect_path,
+            )
             status, final_url, text = await self._get_page(
                 session, urljoin(API_BASE_URL, redirect_path), page_headers
             )
-            if _is_select_locations(final_url):
-                multi_location = True
-            elif status == 200 and _ACCOUNT_SUMMARY_PATTERN.search(text):
-                dashboard_text = text
-            else:
-                _LOGGER.debug(
-                    "Redirect target %s (status %s) has no account data; "
-                    "requesting the dashboard directly",
-                    final_url, status,
-                )
+            multi_location = _is_select_locations(final_url)
+            match = _ACCOUNT_SUMMARY_PATTERN.search(text) if status == 200 else None
 
-        if dashboard_text is None:
-            # Pre-v3.2.4 behavior, and the fallback for anything unexpected.
-            # Also tried for multi-location accounts, in case the portal shows
-            # a default location's dashboard.
-            status, final_url, text = await self._get_page(
-                session, API_DASHBOARD_URL, page_headers
-            )
-            if _is_select_locations(final_url):
-                multi_location = True
-            if status == 200 and _ACCOUNT_SUMMARY_PATTERN.search(text):
-                dashboard_text = text
-            elif multi_location:
+        if match is None:
+            if multi_location:
                 _LOGGER.warning(
                     "AmeriGas account has multiple service locations "
                     "(login redirected to %s), which this integration does not "
@@ -377,18 +392,16 @@ class AmeriGasAPI:
                 raise AmeriGasMultipleLocationsError(
                     "Account has multiple service locations"
                 )
-            elif status != 200:
+            if status != 200:
                 raise AmeriGasAPIError(f"Dashboard fetch failed with status {status}")
-            else:
-                _LOGGER.warning(
-                    "Dashboard page (%s) did not contain accountSummaryViewModel; "
-                    "login redirect target was %s",
-                    final_url, redirect_path or "(none)",
-                )
-                raise AmeriGasAPIError("Could not find accountSummaryViewModel in page")
+            _LOGGER.warning(
+                "Dashboard page (%s) did not contain accountSummaryViewModel; "
+                "login redirect target was %s",
+                final_url, redirect_path or "(none)",
+            )
+            raise AmeriGasAPIError("Could not find accountSummaryViewModel in page")
 
-        match = _ACCOUNT_SUMMARY_PATTERN.search(dashboard_text)
-        return json.loads(match.group(1)), dashboard_text
+        return json.loads(match.group(1)), text
 
     def _parse_account_data(self, account_data: dict[str, Any], dashboard_html: str | None = None) -> dict[str, Any]:
         """Parse raw account data into clean format."""
