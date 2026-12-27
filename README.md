@@ -209,7 +209,7 @@ Data refreshes automatically at **00:00, 06:00, 12:00, and 18:00** daily, plus i
 
 **Days Until Empty shows a very large number** — Expected for low-usage installations (e.g. vacation homes). The sensor caps at 9,999 days for usage below 0.001 gal/day. Check the `calculation` attribute for the exact math.
 
-**API timeouts / sensors unavailable** — Timeout is 45 seconds (raised in v3.0.8). If timeouts persist, use `amerigas.refresh_data` to retry manually.
+**API timeouts / sensors unavailable** — Login times out after 45 seconds and the dashboard after 90, with one automatic retry of the dashboard. If timeouts persist, use `amerigas.refresh_data` to retry manually.
 
 **Finding the pre-delivery level entity** — Developer Tools → States → search `pre_delivery`. On a new installation it is `number.amerigas_propane_pre_delivery_tank_level`.
 

@@ -3,7 +3,7 @@
 The portal is mocked with Home Assistant's aioclient_mock, using the
 request/response shapes seen in a HAR capture of a real browser login.
 """
-from aiohttp import ClientError
+from aiohttp import ClientError, ServerTimeoutError
 from aiohttp.http import SERVER_SOFTWARE as AIOHTTP_USER_AGENT
 import pytest
 from yarl import URL
@@ -98,19 +98,20 @@ def _mock_pre_login(aioclient_mock: AiohttpClientMocker) -> None:
     aioclient_mock.post(API_VALIDATE_EMAIL_URL, json=True)
 
 
-async def test_direct_login_is_tried_first_and_follows_esign_redirect(
+async def test_direct_login_is_tried_first_and_goes_straight_to_dashboard(
     api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
 ) -> None:
     """A working direct login must not load the login page or run the email
-    check: doing so got a working account rejected."""
+    check: doing so got a working account rejected. The slow eSign redirect is
+    skipped."""
     aioclient_mock.post(API_LOGIN_URL, json=LOGIN_OK)
-    _mock_esign_to_dashboard(aioclient_mock)
+    aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
 
     data = await api.async_get_data()
 
     assert data["tank_level"] == 62
     assert data["tank_size"] == 500
-    assert _sent(aioclient_mock) == [("POST", API_LOGIN_URL), ("GET", ESIGN_URL)]
+    assert _sent(aioclient_mock) == [("POST", API_LOGIN_URL), ("GET", API_DASHBOARD_URL)]
     # Same login headers as v3.2.3
     (login_headers,) = _headers_of(aioclient_mock, "POST", API_LOGIN_URL)
     assert login_headers["User-Agent"] == (
@@ -118,7 +119,7 @@ async def test_direct_login_is_tried_first_and_follows_esign_redirect(
     )
     assert "Referer" not in login_headers
     # Pages keep the plain aiohttp User-Agent, not Home Assistant's default
-    (page_headers,) = _headers_of(aioclient_mock, "GET", ESIGN_URL)
+    (page_headers,) = _headers_of(aioclient_mock, "GET", API_DASHBOARD_URL)
     assert page_headers == {"User-Agent": AIOHTTP_USER_AGENT}
 
 
@@ -136,7 +137,7 @@ async def test_each_login_starts_without_old_cookies(
         return AiohttpClientMockResponse("post", URL(API_LOGIN_URL), json=LOGIN_OK)
 
     aioclient_mock.post(API_LOGIN_URL, side_effect=login)
-    _mock_esign_to_dashboard(aioclient_mock)
+    aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
 
     await api.async_get_data()
 
@@ -151,7 +152,7 @@ async def test_blocked_direct_login_retries_with_browser_sequence(
         side_effect=_login_responses({"success": False, "message": BLOCKED_MSG}, LOGIN_OK),
     )
     _mock_pre_login(aioclient_mock)
-    _mock_esign_to_dashboard(aioclient_mock)
+    aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
 
     data = await api.async_get_data()
 
@@ -201,17 +202,16 @@ async def test_browser_retry_still_works_when_priming_steps_fail(
     )
     aioclient_mock.get(API_LOGIN_PAGE_URL, status=500)
     aioclient_mock.post(API_VALIDATE_EMAIL_URL, exc=ClientError("boom"))
-    _mock_esign_to_dashboard(aioclient_mock)
+    aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
 
     data = await api.async_get_data()
 
     assert data["tank_level"] == 62
 
 
-async def test_missing_redirect_url_falls_back_to_dashboard(
+async def test_missing_redirect_url_still_loads_dashboard(
     api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    """Pre-v3.2.4 behavior is kept when the portal gives no redirectUrl."""
     aioclient_mock.post(API_LOGIN_URL, json={"success": True})
     aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
 
@@ -220,16 +220,61 @@ async def test_missing_redirect_url_falls_back_to_dashboard(
     assert data["tank_level"] == 62
 
 
-async def test_unexpected_redirect_page_falls_back_to_dashboard(
-    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+@pytest.mark.parametrize("dashboard", [{"text": "<html>nothing</html>"}, {"status": 500}])
+async def test_dashboard_without_data_follows_login_redirect(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker, dashboard
 ) -> None:
-    aioclient_mock.post(API_LOGIN_URL, json={"success": True, "redirectUrl": "/Notice/Terms"})
-    aioclient_mock.get(f"{BASE}/Notice/Terms", text="<html>terms</html>")
-    aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
+    aioclient_mock.post(API_LOGIN_URL, json=LOGIN_OK)
+    aioclient_mock.get(API_DASHBOARD_URL, **dashboard)
+    _mock_esign_to_dashboard(aioclient_mock)
 
     data = await api.async_get_data()
 
     assert data["tank_level"] == 62
+    assert _sent(aioclient_mock)[1:] == [("GET", API_DASHBOARD_URL), ("GET", ESIGN_URL)]
+
+
+async def test_dashboard_timeout_is_retried_on_the_same_login(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(API_LOGIN_URL, json=LOGIN_OK)
+    attempts = []
+
+    async def slow_once(*_):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise TimeoutError
+        return AiohttpClientMockResponse("get", URL(API_DASHBOARD_URL), text=DASHBOARD_HTML)
+
+    aioclient_mock.get(API_DASHBOARD_URL, side_effect=slow_once)
+
+    data = await api.async_get_data()
+
+    assert data["tank_level"] == 62
+    assert len(attempts) == 2
+    assert _sent(aioclient_mock).count(("POST", API_LOGIN_URL)) == 1
+
+
+async def test_repeated_dashboard_timeout_raises_a_described_error(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(API_LOGIN_URL, json=LOGIN_OK)
+    aioclient_mock.get(API_DASHBOARD_URL, exc=TimeoutError())
+
+    with pytest.raises(AmeriGasAPIError, match="did not respond within 90 seconds"):
+        await api.async_get_data()
+
+    assert _sent(aioclient_mock)[1:] == [("GET", API_DASHBOARD_URL)] * 2
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), ServerTimeoutError()])
+async def test_login_timeout_raises_a_described_error(
+    api: AmeriGasAPI, aioclient_mock: AiohttpClientMocker, error
+) -> None:
+    aioclient_mock.post(API_LOGIN_URL, exc=error)
+
+    with pytest.raises(AmeriGasAPIError, match="Timed out waiting"):
+        await api.async_get_data()
 
 
 async def test_multi_location_raises_clear_error(

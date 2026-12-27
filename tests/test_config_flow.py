@@ -10,9 +10,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMocker,
-    AiohttpClientMockResponse,
 )
-from yarl import URL
 
 from custom_components.amerigas.const import (
     API_DASHBOARD_URL,
@@ -22,7 +20,6 @@ from custom_components.amerigas.const import (
     DOMAIN,
 )
 
-ESIGN_URL = "https://www.myamerigas.com/eSign/eSign"
 DASHBOARD_HTML = (
     "<html><script>var accountSummaryViewModel = "
     '{"ForecastTankLevel": "62", "TankSize": "500"};</script></html>'
@@ -32,11 +29,8 @@ NEW_CREDS = {CONF_USERNAME: "user@example.com", CONF_PASSWORD: "new-password"}
 
 
 def _mock_portal(aioclient_mock: AiohttpClientMocker, login: dict) -> None:
-    async def esign_redirect(*_):
-        return AiohttpClientMockResponse("get", URL(API_DASHBOARD_URL), text=DASHBOARD_HTML)
-
     aioclient_mock.post(API_LOGIN_URL, json=login)
-    aioclient_mock.get(ESIGN_URL, side_effect=esign_redirect)
+    aioclient_mock.get(API_DASHBOARD_URL, text=DASHBOARD_HTML)
     aioclient_mock.get(API_LOGIN_PAGE_URL, text="<html>login</html>")
     aioclient_mock.post(API_VALIDATE_EMAIL_URL, json=True)
 
